@@ -156,6 +156,70 @@ describe("pitch detection on synthetic tones", () => {
     const f0 = dominantF0s(seg.pitchFrames, 0.05, 0.45);
     expect(f0.length).toBeGreaterThan(80);
     expect(Math.abs(cents(median(f0), 110))).toBeLessThan(10);
+    // Its harmonics used to leave a stray ~379 Hz shoulder voice in a quarter of the frames.
+    const body = seg.pitchFrames.filter((f) => f.timeSec >= 0.05 && f.timeSec < 0.45);
+    expect(body.every((f) => f.f0s.length === 1)).toBe(true);
+  });
+
+  // Regression: voices a third apart sit closer than the 16 ms window resolves, so a
+  // triad came out as one or two smeared voices (220/275/330 Hz read as 220 + 330 or a
+  // bogus 182 Hz). Triads from G3 up must give all three notes in nearly every frame.
+  it.each([
+    ["A3 just major", [220, 275, 330]],
+    ["G3 major", [196, 246.94, 293.66]],
+    ["A3 minor", [220, 261.63, 329.63]],
+    ["C4 major", [261.63, 329.63, 392]],
+    ["A4 major", [440, 554.37, 659.26]],
+    ["A5 major", [880, 1108.73, 1318.51]],
+  ])("reads all three notes of a %s triad", (_name, notes) => {
+    const seg = analyze(chord(notes));
+    const body = seg.pitchFrames.filter((f) => f.timeSec >= 0.03 && f.timeSec < 0.47);
+    const exact = body.filter(
+      (f) => f.f0s.length === 3 && f.f0s.every((v, i) => Math.abs(cents(v.hz, notes[i])) < 12),
+    );
+    expect(exact.length / body.length).toBeGreaterThan(0.9);
+    const asset = seg.asset as SoundSequenceAsset;
+    expect(asset.tracks.filter((t) => t.kind !== "noise")).toHaveLength(3);
+  });
+
+  it("does not split a fast single-voice vibrato into chord voices", () => {
+    // A ±80 Hz, 12 Hz wobble sweeps a whole cycle inside the 85 ms chord window, which
+    // would smear it into several peaks; it must stay one voice.
+    const out = new Float32Array(SR * 0.4);
+    let phase = 0;
+    for (let i = 0; i < out.length; i++) {
+      phase += (2 * Math.PI * (260 + 80 * Math.sin((2 * Math.PI * 12 * i) / SR))) / SR;
+      out[i] = 0.4 * Math.sin(phase);
+    }
+    const voiced = analyze(out).pitchFrames.filter((f) => f.f0s.length > 0);
+    expect(voiced.length).toBeGreaterThan(90);
+    expect(voiced.filter((f) => f.f0s.length > 1).length).toBeLessThanOrEqual(2);
+  });
+
+  it("keeps each sustained triad voice as one note instead of 18 ms fragments", () => {
+    // The voices beat 55 Hz apart, which dented the 8 ms envelope every 18 ms and used
+    // to be read as a re-attack on every beat.
+    const asset = analyze(chord([220, 275, 330])).asset as SoundSequenceAsset;
+    const tones = asset.tracks.filter((t) => t.kind !== "noise");
+    expect(tones.map((t) => t.events.length)).toEqual([1, 1, 1]);
+  });
+
+  it("still splits a repeated note at a 10 ms gap", () => {
+    const note = sine(440, SR, 0.2, 0.3);
+    const fade = SR * 0.005;
+    for (let i = 0; i < note.length; i++) {
+      note[i] *= Math.min(1, i / fade, (note.length - 1 - i) / fade);
+    }
+    const gap = Math.round(SR * 0.01);
+    const out = new Float32Array(note.length * 3 + gap * 2);
+    for (let k = 0; k < 3; k++) out.set(note, k * (note.length + gap));
+    const asset = analyze(out).asset as SoundSequenceAsset;
+    const tones = asset.tracks.filter((t) => t.kind !== "noise");
+    expect(tones).toHaveLength(1);
+    expect(tones[0].events).toHaveLength(3);
+    for (const e of tones[0].events) {
+      expect(Math.abs(cents(e.sweep[Math.floor(e.sweep.length / 2)][1], 440))).toBeLessThan(25);
+    }
   });
 
   it("picks the soft (sine-like) builtin wave for a sine", () => {
