@@ -39,5 +39,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
 
   ::CoUninitialize();
+  // The window and Flutter engine are gone at this point. End the process
+  // without running DLL shutdown: flutter_soloud_plugin's static teardown
+  // waits on its audio thread during ExitProcess, which never returns, and
+  // left a hidden sound_asset_studio.exe running after every close.
+  ::TerminateProcess(::GetCurrentProcess(), EXIT_SUCCESS);
   return EXIT_SUCCESS;
 }

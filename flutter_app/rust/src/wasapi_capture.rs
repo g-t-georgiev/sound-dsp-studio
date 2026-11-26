@@ -101,6 +101,9 @@ impl WasapiCaptureController {
             // (where Windows stops firing loopback packets) is zero-padded sample-accurately.
             let mut last_packet_end = Instant::now();
             let mut raw_bytes = Vec::<u8>::with_capacity(sr as usize * channels * 4 / 10);
+            // Reused per packet instead of allocating on every wake-up.
+            let mut chunk = Vec::<u8>::new();
+            let mut mono = Vec::<f32>::with_capacity(sr as usize / 10);
 
             while running.load(Ordering::SeqCst) {
                 let wait_res = event_handle.wait_for_event(25);
@@ -132,7 +135,7 @@ impl WasapiCaptureController {
                     if next == 0 {
                         break;
                     }
-                    let mut chunk = vec![0u8; next as usize * channels * 4];
+                    chunk.resize(next as usize * channels * 4, 0);
                     let (read_n, _flags) = capture_client
                         .read_from_device(&mut chunk)
                         .unwrap_or((0, BufferInfo::none()));
@@ -156,7 +159,7 @@ impl WasapiCaptureController {
                     last_packet_end = now;
 
                     if !is_paused {
-                        let mut mono = Vec::with_capacity(frames_read);
+                        mono.clear();
                         let mut peak = 0.0_f32;
                         for f in 0..frames_read {
                             let mut sum = 0.0_f32;

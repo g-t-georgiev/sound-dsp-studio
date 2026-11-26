@@ -52,8 +52,11 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
   int? _playlistWinId;
   int? _inspectorWinId;
   int? _eqWinId;
-  Map<String, dynamic> _playlistInitPayload = const {};
-  Map<String, dynamic> _inspectorInitPayload = const {};
+  // Panel widgets are built once and reused, so the HUD's 30 Hz meter and
+  // clock rebuilds don't rebuild the (heavy) panels too.
+  Widget? _playlistPanel;
+  Widget? _inspectorPanel;
+  Widget? _eqPanel;
   bool _plVisible = false;
   bool _dspVisible = false;
   bool _eqPoppedOut = false;
@@ -164,8 +167,12 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
       final payload = await _buildWorkspacePayload();
       if (!mounted) return;
       setState(() {
-        _playlistInitPayload = payload;
         _playlistWinId = StudioPanelIds.playlist;
+        _playlistPanel = PlaylistWindowApp(
+          windowId: StudioPanelIds.playlist,
+          hudWindowId: StudioPanelIds.hud,
+          initialPayload: payload,
+        );
         if (show) _plVisible = true;
       });
     } else if (show && !_plVisible) {
@@ -179,8 +186,12 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
       final payload = await _buildWorkspacePayload();
       if (!mounted) return;
       setState(() {
-        _inspectorInitPayload = payload;
         _inspectorWinId = StudioPanelIds.inspector;
+        _inspectorPanel = ReviewWindowApp(
+          windowId: StudioPanelIds.inspector,
+          hudWindowId: StudioPanelIds.hud,
+          initialPayload: payload,
+        );
         if (show) _dspVisible = true;
       });
     } else if (show && !_dspVisible) {
@@ -191,7 +202,14 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
 
   Future<void> _ensureEqWindow() async {
     if (_eqWinId == null) {
-      setState(() => _eqWinId = StudioPanelIds.eq);
+      setState(() {
+        _eqWinId = StudioPanelIds.eq;
+        _eqPanel = const EqWindowApp(
+          windowId: StudioPanelIds.eq,
+          hudWindowId: StudioPanelIds.hud,
+          initialPayload: {},
+        );
+      });
     }
     await _resizeForPanels();
   }
@@ -562,29 +580,21 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
     }
 
     return [
-      if (_playlistWinId != null)
+      if (_playlistPanel != null)
         panel(
           'panel-playlist',
           const Rect.fromLTWH(0, _hudHeight, _plWidth, _panelHeight),
           _plVisible,
-          PlaylistWindowApp(
-            windowId: _playlistWinId!,
-            hudWindowId: StudioPanelIds.hud,
-            initialPayload: _playlistInitPayload,
-          ),
+          _playlistPanel!,
         ),
-      if (_inspectorWinId != null)
+      if (_inspectorPanel != null)
         panel(
           'panel-inspector',
           Rect.fromLTWH(_rightX, _hudHeight, _rightWidth, _dspHeight),
           _dspVisible,
-          ReviewWindowApp(
-            windowId: _inspectorWinId!,
-            hudWindowId: StudioPanelIds.hud,
-            initialPayload: _inspectorInitPayload,
-          ),
+          _inspectorPanel!,
         ),
-      if (_eqWinId != null)
+      if (_eqPanel != null)
         panel(
           'panel-eq',
           Rect.fromLTWH(
@@ -594,11 +604,7 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
             _eqHeight,
           ),
           _eqPoppedOut,
-          EqWindowApp(
-            windowId: _eqWinId!,
-            hudWindowId: StudioPanelIds.hud,
-            initialPayload: const {},
-          ),
+          _eqPanel!,
         ),
     ];
   }
@@ -634,6 +640,18 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
                     active: _eqPoppedOut,
                     tooltip: 'Pop Equalizer & Wavetable Rack window in/out',
                     onPressed: _toggleEqDock,
+                  ),
+                  const SizedBox(width: 8),
+                  Tooltip(
+                    message: 'Close Sound Asset Studio',
+                    child: InkWell(
+                      onTap: () => windowManager.close(),
+                      child: const Icon(
+                        Icons.close,
+                        size: 15,
+                        color: StudioColors.textSecondary,
+                      ),
+                    ),
                   ),
                 ],
               ),
