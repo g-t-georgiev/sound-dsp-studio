@@ -69,7 +69,8 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
   void initState() {
     super.initState();
     _configureFrameless();
-    _initSoLoud();
+    // SoLoud is initialised lazily on first playback (_playSegment) rather than
+    // when the pop-out engine starts.
     _applyWorkspacePayload(widget.initialPayload);
     DesktopMultiWindow.setMethodHandler(_handleMethodCall);
   }
