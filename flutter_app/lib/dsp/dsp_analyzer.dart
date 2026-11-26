@@ -954,7 +954,8 @@ class DspAnalyzer {
     final minBin = math.max(2, (48.0 / freqPerBin).floor());
     final maxBin = math.min((fftSize ~/ 2) - 1, (6500.0 / freqPerBin).ceil());
     final flatMaxBin = math.min((fftSize ~/ 2) - 1, (8500.0 / freqPerBin).ceil());
-    final skirtBins = math.max(8, ((fftSize / winSize) * 1.9).round());
+    final shortSkirtBins = math.max(8, ((fftSize / winSize) * 1.9).round());
+    final lowSkirtBins = math.max(6, ((fftSize / lowWinSize) * 1.9).round());
 
     final padHalf = lowWinSize >> 1;
     final padded = Float32List(samples.length + lowWinSize);
@@ -1166,10 +1167,31 @@ class DspAnalyzer {
         }
       }
 
+      // Missing fundamental: voices a fifth or fourth apart (220 + 330 Hz, 440 + 660 Hz)
+      // repeat at their common divisor, so YIN locks onto a period (110 / 220 Hz) with no
+      // energy of its own. Leave such chords to the spectral polyphony search below. The
+      // check runs in the 42.7 ms spectrum's own scale, where a real fundamental is never
+      // this weak; above 180 Hz the cheap 16 ms spectrum screens frames first.
+      bool isMissingFundamental(double hz) {
+        if (hz >= 180.0 && _peakNearHz(mag, hz, freqPerBin, 4).mag >= maxMag * 0.08) {
+          return false;
+        }
+        final lowSpec = getLowMag();
+        var lowPeak = 0.0;
+        for (var b = minBin; b < flatMaxBin; b++) {
+          if (lowSpec[b] > lowPeak) lowPeak = lowSpec[b];
+        }
+        return _peakNearHz(lowSpec, hz, freqPerBin, 2).mag < lowPeak * 0.08;
+      }
+
+      var missingFundamental = false;
       if (yinCand != null && yinCand.clarity >= 0.62) {
         var refinedHz = yinCand.hz;
         var validPrimary = true;
-        if (yinCand.hz < 180.0) {
+        if (isMissingFundamental(yinCand.hz)) {
+          validPrimary = false;
+          missingFundamental = true;
+        } else if (yinCand.hz < 180.0) {
           final lowSpec = getLowMag();
           final pYin = _peakNearHz(lowSpec, yinCand.hz, freqPerBin, 2);
           final pH2 = _peakNearHz(lowSpec, yinCand.hz * 2.0, freqPerBin, 2);
@@ -1202,6 +1224,23 @@ class DspAnalyzer {
       // Each pass must consume the winning peak or the loop can spin forever:
       // a rejected candidate's harmonics are suppressed at its *resolved* hz,
       // which may not touch bestBin. Clear bestBin itself and cap the passes.
+      var skirtBins = shortSkirtBins;
+      if (missingFundamental) {
+        // The 16 ms window cannot separate voices only one common-divisor apart (220 vs
+        // 330 Hz smear into one lobe that wobbles with their beating), so search the
+        // 42.7 ms spectrum instead and rescale the relative thresholds to it.
+        final lowSpec = getLowMag();
+        residual.setAll(0, lowSpec);
+        maxMag = 0.0;
+        totalEnergy = 0.0;
+        for (var b = minBin; b < flatMaxBin; b++) {
+          final m = lowSpec[b];
+          if (m > maxMag) maxMag = m;
+          totalEnergy += m * m;
+        }
+        skirtBins = lowSkirtBins;
+      }
+
       var passes = 0;
       while (candidates.length < 3 && passes++ < 12) {
         if (candidates.isNotEmpty) {
