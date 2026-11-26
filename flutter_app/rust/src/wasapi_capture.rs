@@ -9,10 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-use wasapi::{
-    initialize_mta, AudioClient, DeviceEnumerator, Direction, SampleType, ShareMode, StreamMode,
-    WaveFormat,
-};
+use wasapi::{initialize_mta, BufferInfo, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
 pub struct RawCapture {
     pub sample_rate: u32,
@@ -71,7 +68,7 @@ impl WasapiCaptureController {
                 Direction::Capture
             };
             let device = enumerator
-                .get_default_device(&direction)
+                .get_default_device(direction)
                 .expect("No default WASAPI audio device");
             let mut audio_client = device
                 .get_iaudioclient()
@@ -83,18 +80,15 @@ impl WasapiCaptureController {
             sr_out.store(sr, Ordering::SeqCst);
 
             let desired_format =
-                WaveFormat::new(32, 32, &SampleType::Float, sr as usize, channels, None);
+                WaveFormat::new(32, 32, SampleType::Float, sr as usize, channels, None);
             let mode = StreamMode::EventsShared {
                 autoconvert: true,
                 buffer_duration_hns: 200_000, // 20 ms
             };
             audio_client
-                .initialize_client(
-                    &desired_format,
-                    &Direction::Capture,
-                    &ShareMode::Shared,
-                    &mode,
-                )
+                // Opening a Render endpoint with Direction::Capture makes wasapi-rs
+                // set AUDCLNT_STREAMFLAGS_LOOPBACK.
+                .initialize_client(&desired_format, Direction::Capture, mode, None)
                 .expect("WASAPI initialize_client failed");
 
             let event_handle = audio_client.set_get_eventhandle().expect("event handle");
@@ -140,7 +134,7 @@ impl WasapiCaptureController {
                     let mut chunk = vec![0u8; next as usize * channels * 4];
                     let (read_n, _flags) = capture_client
                         .read_from_device(&mut chunk)
-                        .unwrap_or((0, Default::default()));
+                        .unwrap_or((0, BufferInfo::none()));
                     if read_n > 0 {
                         raw_bytes.extend_from_slice(&chunk[..read_n as usize * channels * 4]);
                         frames_read += read_n as usize;
