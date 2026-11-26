@@ -51,7 +51,6 @@ debugPrint("onSend result: $result");
 ```
 
 ---
-**Local patch (sound_asset_studio):** vendored from pub.dev 0.2.1. Only change:
-`windows/flutter_window.cc` sets `ImpellerSwitch::Disabled` on each pop-out engine.
+**Local patch (sound_asset_studio):** vendored from pub.dev 0.2.1. Changes:
 - Pop-out windows are created borderless (`WS_POPUP`) instead of using window_manager.
 - Adds `WindowController.startDragging()` (Windows) for moving borderless pop-outs.
