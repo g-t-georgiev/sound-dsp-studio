@@ -144,14 +144,14 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
 
   Size _desiredWindowSize() {
     if (!_plVisible && !_rightColumnVisible) return WinampDockGeometry.hudSize;
-    final width = math.max(
+    final width = math.max<double>(
       WinampDockGeometry.hudSize.width,
-      (_plVisible ? _plWidth : 0) + (_rightColumnVisible ? _rightWidth : 0),
+      (_plVisible ? _plWidth : 0.0) + (_rightColumnVisible ? _rightWidth : 0.0),
     );
     final rightHeight = _dspVisible
-        ? _dspHeight + (_eqPoppedOut ? _eqHeight : 0)
+        ? _dspHeight + (_eqPoppedOut ? _eqHeight : 0.0)
         : (_eqPoppedOut ? _eqHeight : 0.0);
-    final panelsHeight = math.max(_plVisible ? _panelHeight : 0.0, rightHeight);
+    final panelsHeight = math.max<double>(_plVisible ? _panelHeight : 0.0, rightHeight);
     return Size(width, _hudHeight + panelsHeight);
   }
 
