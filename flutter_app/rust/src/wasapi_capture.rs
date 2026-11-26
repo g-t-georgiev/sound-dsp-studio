@@ -117,7 +117,8 @@ impl WasapiCaptureController {
                         let gap_frames = (elapsed.as_secs_f64() * sr as f64).floor() as usize;
                         if gap_frames > 0 && !is_paused {
                             let mut guard = buffer.lock().unwrap();
-                            guard.resize(guard.len() + gap_frames, 0.0);
+                            let len = guard.len();
+                            guard.resize(len + gap_frames, 0.0);
                             peak_bits.store((-90.0_f32).to_bits(), Ordering::Relaxed);
                         }
                         last_packet_end += Duration::from_secs_f64(gap_frames as f64 / sr as f64);
@@ -148,7 +149,8 @@ impl WasapiCaptureController {
                         let missing = ((elapsed - packet_dur).as_secs_f64() * sr as f64).round() as usize;
                         if missing > 0 {
                             let mut guard = buffer.lock().unwrap();
-                            guard.resize(guard.len() + missing, 0.0);
+                            let len = guard.len();
+                            guard.resize(len + missing, 0.0);
                         }
                     }
                     last_packet_end = now;
