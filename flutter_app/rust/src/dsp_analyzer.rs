@@ -21,7 +21,7 @@ pub struct SegmentAnalysis {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DisentangledStreamResult {
+pub struct DisentangledPcm {
     pub background_pcm: Vec<f32>,
     pub harmonic_fg_pcm: Vec<f32>,
     pub percussive_fg_pcm: Vec<f32>,
@@ -522,14 +522,14 @@ pub fn hpss_separate(
 }
 
 /// Full 3-stage REPET + HPSS signal separation for overlapping gameplay recordings.
-pub fn disentangle_repet_hpss(samples: &[f32], sample_rate: u32) -> DisentangledStreamResult {
+pub fn disentangle_repet_hpss(samples: &[f32], sample_rate: u32) -> DisentangledPcm {
     let stft = compute_stft(samples, 1024, 256);
     if let Some((bg_mask, fg_mask, period_sec, confidence)) = repet_separate(&stft, sample_rate) {
         let background_pcm = reconstruct_masked_stft(&stft, &bg_mask);
         let (harm_mask, perc_mask) = hpss_separate(&stft, Some(&fg_mask), 13, 15);
         let harmonic_fg_pcm = reconstruct_masked_stft(&stft, &harm_mask);
         let percussive_fg_pcm = reconstruct_masked_stft(&stft, &perc_mask);
-        DisentangledStreamResult {
+        DisentangledPcm {
             background_pcm,
             harmonic_fg_pcm,
             percussive_fg_pcm,
@@ -538,7 +538,7 @@ pub fn disentangle_repet_hpss(samples: &[f32], sample_rate: u32) -> Disentangled
         }
     } else {
         let (harm_mask, perc_mask) = hpss_separate(&stft, None, 13, 15);
-        DisentangledStreamResult {
+        DisentangledPcm {
             background_pcm: vec![],
             harmonic_fg_pcm: reconstruct_masked_stft(&stft, &harm_mask),
             percussive_fg_pcm: reconstruct_masked_stft(&stft, &perc_mask),

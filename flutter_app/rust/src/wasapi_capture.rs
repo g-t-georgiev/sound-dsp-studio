@@ -2,7 +2,10 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex,
 };
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
+#[cfg(windows)]
+use std::thread;
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -11,7 +14,7 @@ use wasapi::{
     WaveFormat,
 };
 
-pub struct CaptureSession {
+pub struct RawCapture {
     pub sample_rate: u32,
     pub samples: Vec<f32>,
 }
@@ -190,11 +193,11 @@ impl WasapiCaptureController {
         Err("WASAPI capture is only available on Windows 11".to_string())
     }
 
-    pub fn stop(&mut self) -> CaptureSession {
+    pub fn stop(&mut self) -> RawCapture {
         self.stop_internal();
         let sr = self.sample_rate.load(Ordering::SeqCst);
         let samples = std::mem::take(&mut *self.buffer.lock().unwrap());
-        CaptureSession {
+        RawCapture {
             sample_rate: sr,
             samples,
         }

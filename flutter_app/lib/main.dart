@@ -1,12 +1,15 @@
 import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'capture/audio_capture_backend.dart';
+import 'src/rust/frb_generated.dart';
 import 'windows/eq_window.dart';
 import 'windows/hud_window.dart';
 import 'windows/playlist_window.dart';
 import 'windows/review_window.dart';
 
-void main(List<String> args) {
+Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
 
   // desktop_multi_window passes ['multi_window', windowIdStr, jsonArgs]
@@ -41,6 +44,11 @@ void main(List<String> args) {
         ));
         return;
     }
+  }
+
+  // Only the main HUD window talks to the Rust WASAPI engine.
+  if (Platform.isWindows) {
+    await RustLib.init();
   }
 
   final backend = CaptureBackendFactory.createForCurrentPlatform();
