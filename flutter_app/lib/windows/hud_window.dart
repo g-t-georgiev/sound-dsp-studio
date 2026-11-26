@@ -1,3 +1,4 @@
+import 'dart:isolate';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -292,7 +293,8 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
         final incoming = (map['segments'] as List?) ?? const [];
         for (final item in incoming) {
           _segments.add(
-            await SegmentIpcCodec.decode(Map<String, dynamic>.from(item as Map)),
+            await SegmentIpcCodec.decode(
+                Map<String, dynamic>.from(item as Map)),
           );
         }
         _selectedSegId = map['selectId'] as String? ?? _selectedSegId;
@@ -357,35 +359,43 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
     _lastRawBatch = batch;
     _sourceLabel = batch.sourceLabel;
 
-    final threshDbfs = _gateMode == 'auto'
-        ? -44.0
-        : (double.tryParse(_gateMode) ?? -44.0);
-    final slices = DspAnalyzer.segmentAudioBuffer(
-      batch.monoSamples,
-      batch.sampleRate,
-      options: SegmentationOptions(
-        silenceThresholdDbfs: threshDbfs,
-        minSilenceGapMs: _minGapMs,
-        minSegmentMs: 45,
-        adaptiveGate: _gateMode == 'auto',
-      ),
+    final threshDbfs =
+        _gateMode == 'auto' ? -44.0 : (double.tryParse(_gateMode) ?? -44.0);
+    // Segmentation + per-cue analysis is heavy (seconds to minutes for long
+    // captures, far longer in debug builds). Run it off the UI isolate so the
+    // HUD keeps painting. Only plain locals are captured by the closure.
+    final samples = batch.monoSamples;
+    final sampleRate = batch.sampleRate;
+    final options = SegmentationOptions(
+      silenceThresholdDbfs: threshDbfs,
+      minSilenceGapMs: _minGapMs,
+      minSegmentMs: 45,
+      adaptiveGate: _gateMode == 'auto',
     );
-
     final stamp = DateTime.now().millisecondsSinceEpoch % 10000;
-    final nextSegs = <AnalyzedSegment>[];
-    for (var i = 0; i < slices.length; i++) {
-      final sl = slices[i];
-      nextSegs.add(DspAnalyzer.analyzeSingleSegment(
-        sl.samples,
-        batch.sampleRate,
-        id: 'captured-sound-$stamp-${i + 1}',
-        label: 'Segment ${i + 1} (${sl.startSec.toStringAsFixed(2)}s)',
-        startSec: sl.startSec,
-        endSec: sl.endSec,
-        silenceBeforeMs: sl.silenceBeforeMs,
-        origin: origin,
-      ));
-    }
+    final nextSegs = await Isolate.run(() {
+      final slices = DspAnalyzer.segmentAudioBuffer(
+        samples,
+        sampleRate,
+        options: options,
+      );
+      final segs = <AnalyzedSegment>[];
+      for (var i = 0; i < slices.length; i++) {
+        final sl = slices[i];
+        segs.add(DspAnalyzer.analyzeSingleSegment(
+          sl.samples,
+          sampleRate,
+          id: 'captured-sound-$stamp-${i + 1}',
+          label: 'Segment ${i + 1} (${sl.startSec.toStringAsFixed(2)}s)',
+          startSec: sl.startSec,
+          endSec: sl.endSec,
+          silenceBeforeMs: sl.silenceBeforeMs,
+          origin: origin,
+        ));
+      }
+      return segs;
+    });
+    if (!mounted) return;
 
     _segments = nextSegs;
     _selectedSegId = nextSegs.isNotEmpty ? nextSegs.first.id : null;
@@ -638,9 +648,8 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
                         ),
                         const SizedBox(width: 8),
                         FilledButton.icon(
-                          onPressed: _state == CaptureState.stopping
-                              ? null
-                              : _onStop,
+                          onPressed:
+                              _state == CaptureState.stopping ? null : _onStop,
                           style: FilledButton.styleFrom(
                             backgroundColor: StudioColors.rose,
                             foregroundColor: Colors.white,
