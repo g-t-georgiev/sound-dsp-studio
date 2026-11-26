@@ -456,7 +456,8 @@ function extractPitchFrames(
   const win = hannWindow(winSize);
   const lowWin = hannWindow(lowWinSize);
   const freqPerBin = sampleRate / fftSize;
-  const skirtBins = Math.max(8, Math.round((fftSize / winSize) * 1.9));
+  const shortSkirtBins = Math.max(8, Math.round((fftSize / winSize) * 1.9));
+  const lowSkirtBins = Math.max(6, Math.round((fftSize / lowWinSize) * 1.9));
 
   const minBin = Math.max(2, Math.floor(48 / freqPerBin));
   const maxBin = Math.min((fftSize >> 1) - 1, Math.ceil(6500 / freqPerBin));
@@ -664,10 +665,27 @@ function extractPitchFrames(
     };
 
     // Step 1: Anchor primary pitch using YIN; only FFT-refine >= 175 Hz, and guard < 180 Hz against pure beat ghosts
+    // Missing fundamental: voices a fifth or fourth apart (220 + 330 Hz, 440 + 660 Hz)
+    // repeat at their common divisor, so YIN locks onto a period (110 / 220 Hz) with no
+    // energy of its own. Leave such chords to the spectral polyphony search below. The
+    // check runs in the 42.7 ms spectrum's own scale, where a real fundamental is never
+    // this weak; above 180 Hz the cheap 16 ms spectrum screens frames first.
+    const isMissingFundamental = (hz: number): boolean => {
+      if (hz >= 180 && peakNearHz(mag, hz, freqPerBin, 4).mag >= maxMag * 0.08) return false;
+      const lowSpec = getLowMag();
+      let lowPeak = 0;
+      for (let b = minBin; b < flatMaxBin; b++) if (lowSpec[b] > lowPeak) lowPeak = lowSpec[b];
+      return peakNearHz(lowSpec, hz, freqPerBin, 2).mag < lowPeak * 0.08;
+    };
+
+    let missingFundamental = false;
     if (yinCandidate && yinCandidate.clarity >= 0.62) {
       let refinedHz = yinCandidate.hz;
       let validPrimary = true;
-      if (yinCandidate.hz < 180) {
+      if (isMissingFundamental(yinCandidate.hz)) {
+        validPrimary = false;
+        missingFundamental = true;
+      } else if (yinCandidate.hz < 180) {
         const lowSpec = getLowMag();
         const pYin = peakNearHz(lowSpec, yinCandidate.hz, freqPerBin, 2);
         const pH2 = peakNearHz(lowSpec, yinCandidate.hz * 2, freqPerBin, 2);
@@ -701,8 +719,28 @@ function extractPitchFrames(
     }
 
     // Step 2: Polyphony search for concurrent voices (using suppressed residual spectrum)
+    let skirtBins = shortSkirtBins;
+    if (missingFundamental) {
+      // The 16 ms window cannot separate voices only one common-divisor apart (220 vs
+      // 330 Hz smear into one lobe that wobbles with their beating), so search the
+      // 42.7 ms spectrum instead and rescale the relative thresholds to it.
+      const lowSpec = getLowMag();
+      residual.set(lowSpec);
+      maxMag = 0;
+      totalEnergy = 0;
+      for (let b = minBin; b < flatMaxBin; b++) {
+        const m = lowSpec[b];
+        if (m > maxMag) maxMag = m;
+        totalEnergy += m * m;
+      }
+      skirtBins = lowSkirtBins;
+    }
     const maxVoices = 3;
-    while (f0s.length < maxVoices) {
+    // Each pass must consume the winning peak, otherwise the same bin wins forever:
+    // a candidate's harmonics are suppressed at its *resolved* hz (e.g. a sub-octave
+    // root), which need not cover bestBin. Clear bestBin itself and cap the passes.
+    let passes = 0;
+    while (f0s.length < maxVoices && passes++ < 12) {
       if (f0s.length > 0) {
         let remEnergy = 0;
         for (let b = minBin; b < flatMaxBin; b++) {
@@ -811,6 +849,9 @@ function extractPitchFrames(
       }
 
       suppressHarmonics(hz);
+      for (let k = Math.max(0, bestBin - 2); k <= Math.min(residual.length - 1, bestBin + 2); k++) {
+        residual[k] = 0;
+      }
     }
 
     f0s.sort((a, b) => a.hz - b.hz);

@@ -116,6 +116,48 @@ describe("pitch detection on synthetic tones", () => {
     expect(validateSoundAsset(asset).valid).toBe(true);
   });
 
+  /** Sums sines with 10 ms fades so the attack/release transients stay small. */
+  function chord(hzs: number[], durationSec = 0.5, amp = 0.3): Float32Array {
+    const tones = hzs.map((hz) => sine(hz, SR, durationSec, amp));
+    const fade = SR * 0.01;
+    return tones[0].map(
+      (_, i) =>
+        tones.reduce((sum, t) => sum + t[i], 0) *
+        Math.min(1, i / fade, (tones[0].length - 1 - i) / fade),
+    );
+  }
+
+  // Regression: two voices a fifth apart repeat at their common divisor (110 Hz), which
+  // YIN reported as the root with a stray 379 Hz side voice instead of the two notes.
+  it.each([
+    [220, 330],
+    [440, 660],
+    [200, 300],
+  ])("separates a %i + %i Hz chord instead of reporting its missing fundamental", (lo, hi) => {
+    const seg = analyze(chord([lo, hi]));
+    const body = seg.pitchFrames.filter((f) => f.timeSec >= 0.03 && f.timeSec < 0.47);
+    expect(body.length).toBeGreaterThan(90);
+    for (const f of body) {
+      expect(f.f0s).toHaveLength(2);
+      expect(Math.abs(cents(f.f0s[0].hz, lo))).toBeLessThan(10);
+      expect(Math.abs(cents(f.f0s[1].hz, hi))).toBeLessThan(10);
+    }
+    // Nothing at the common divisor, bar the last frame whose window is mostly padding.
+    const inner = seg.pitchFrames.filter((f) => f.timeSec >= 0.01 && f.timeSec < 0.49);
+    for (const f of inner.flatMap((p) => p.f0s)) {
+      expect(Math.abs(cents(f.hz, lo / 2))).toBeGreaterThan(100);
+    }
+    const asset = seg.asset as SoundSequenceAsset;
+    expect(asset.tracks.filter((t) => t.kind !== "noise")).toHaveLength(2);
+  });
+
+  it("still reports a real low fundamental with strong harmonics as one voice", () => {
+    const seg = analyze(chord([110, 220, 330]));
+    const f0 = dominantF0s(seg.pitchFrames, 0.05, 0.45);
+    expect(f0.length).toBeGreaterThan(80);
+    expect(Math.abs(cents(median(f0), 110))).toBeLessThan(10);
+  });
+
   it("picks the soft (sine-like) builtin wave for a sine", () => {
     expect(analyze(sine(440, SR, 0.4)).wavetable.bestWave).toBe("soft");
   });
@@ -201,6 +243,22 @@ describe("pitch detection on sample captures", () => {
       }
     },
   );
+});
+
+describe("analysis always terminates", () => {
+  // Regression: at 0.408 s the polyphony search picked a 738 Hz peak, resolved it to a
+  // 425 Hz root and suppressed that root's harmonics, which left the 738 Hz bin intact, so
+  // the same bin won every pass and analysis never returned.
+  it("analyses captured-sound-3-2-synth in well under a few seconds", async () => {
+    const decoded = await decodeAudioFile(
+      readFixtureArrayBuffer("captured-sound-3-2-synth", ".wav"),
+    );
+    const t0 = performance.now();
+    const seg = analyze(decoded.samples, decoded.sampleRate);
+    expect(performance.now() - t0).toBeLessThan(5000);
+    expect(validateSoundAsset(seg.asset).errors).toEqual([]);
+    expect(seg.pitchFrames.every((f) => f.f0s.length <= 3)).toBe(true);
+  }, 10_000);
 });
 
 describe("segmentAudioBuffer", () => {
