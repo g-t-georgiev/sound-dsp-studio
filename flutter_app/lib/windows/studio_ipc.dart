@@ -38,7 +38,7 @@ class StudioIpcMethods {
   static const String windowClosed = 'studio.windowClosed';
 }
 
-/// Persists raw PCM to a fast temp f32 file so `desktop_multi_window` IPC
+/// Persists raw PCM to a fast temp f32 file so cross-window IPC
 /// stays instant even for long 60s+ gameplay captures.
 class PcmTempBridge {
   static Future<String> writeSamples(String key, Float32List samples) async {
@@ -63,9 +63,32 @@ class PcmTempBridge {
   }
 }
 
-/// Serializes an AnalyzedSegment + optional temp PCM path for cross-window IPC.
+/// Serializes an AnalyzedSegment for HUD <-> panel messages.
+///
+/// The panels share the HUD's isolate, so segments travel by reference through
+/// [_live] instead of being re-analyzed from a temp PCM file on every sync.
 class SegmentIpcCodec {
+  static final Map<String, AnalyzedSegment> _live = {};
+
+  /// Drops cached segments that are no longer in the workspace.
+  static void retainOnly(Iterable<String> ids) {
+    final keep = ids.toSet();
+    _live.removeWhere((id, _) => !keep.contains(id));
+  }
+
   static Future<Map<String, dynamic>> encode(AnalyzedSegment seg) async {
+    _live[seg.id] = seg;
+    return {
+      'id': seg.id,
+      'live': true,
+      'label': seg.label,
+      'exported': seg.exported,
+    };
+  }
+
+  /// File-based encoding (temp PCM + asset JSON), kept for exports/tools that
+  /// need a self-contained form.
+  static Future<Map<String, dynamic>> encodeDetached(AnalyzedSegment seg) async {
     final pcmPath = seg.samples.isNotEmpty
         ? await PcmTempBridge.writeSamples(seg.id, seg.samples)
         : '';
@@ -86,6 +109,10 @@ class SegmentIpcCodec {
   }
 
   static Future<AnalyzedSegment> decode(Map<String, dynamic> map) async {
+    if (map['live'] == true) {
+      final cached = _live[map['id']];
+      if (cached != null) return cached;
+    }
     final pcmPath = map['pcmPath'] as String? ?? '';
     final samples = await PcmTempBridge.readSamples(pcmPath);
     final sr = (map['sampleRate'] as num?)?.toInt() ?? 48000;
