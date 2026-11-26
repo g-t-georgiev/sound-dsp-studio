@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../src/rust/api/studio.dart' as rust;
+
 enum CaptureInputSource {
   systemLoopback,
   microphone,
@@ -149,24 +151,27 @@ class WindowsWasapiBackend implements AudioCaptureBackend {
   @override
   Future<void> startCapture(CaptureInputSource source) async {
     _activeSource = source;
-    // Calls generated FRB FFI: rust::api::start_wasapi_capture(is_loopback)
+    await rust.startWasapiCapture(
+      loopback: source == CaptureInputSource.systemLoopback,
+    );
     _stateController.add(CaptureState.recording);
     _meterPollTimer?.cancel();
-    _meterPollTimer = Timer.periodic(const Duration(milliseconds: 33), (_) {
-      // Polls atomic Peak/RMS dBFS from Rust capture thread via FRB
-      // _meterController.add(rustApi.pollCaptureLevelDbfs());
+    _meterPollTimer = Timer.periodic(const Duration(milliseconds: 33), (_) async {
+      // Polls the atomic peak dBFS written by the Rust capture thread.
+      final level = await rust.pollCaptureLevelDbfs();
+      if (!_meterController.isClosed) _meterController.add(level);
     });
   }
 
   @override
   Future<void> pauseCapture() async {
-    // rustApi.setCapturePaused(true);
+    await rust.setCapturePaused(paused: true);
     _stateController.add(CaptureState.paused);
   }
 
   @override
   Future<void> resumeCapture() async {
-    // rustApi.setCapturePaused(false);
+    await rust.setCapturePaused(paused: false);
     _stateController.add(CaptureState.recording);
   }
 
@@ -175,14 +180,14 @@ class WindowsWasapiBackend implements AudioCaptureBackend {
     _meterPollTimer?.cancel();
     _stateController.add(CaptureState.stopping);
     try {
-      // final pcm = await rustApi.stopWasapiCapture();
+      final pcm = await rust.stopWasapiCapture();
       return CapturedAudioBuffer(
-        monoSamples: Float32List(0),
-        sampleRate: 48000,
+        monoSamples: pcm.samples,
+        sampleRate: pcm.sampleRate,
         source: _activeSource,
         sourceLabel: _activeSource == CaptureInputSource.systemLoopback
-            ? 'WASAPI Loopback (48 kHz)'
-            : 'WASAPI Microphone (48 kHz)',
+            ? 'WASAPI Loopback (${pcm.sampleRate ~/ 1000} kHz)'
+            : 'WASAPI Microphone (${pcm.sampleRate ~/ 1000} kHz)',
       );
     } finally {
       _stateController.add(CaptureState.idle);

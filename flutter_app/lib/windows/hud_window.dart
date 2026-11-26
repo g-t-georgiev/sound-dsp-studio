@@ -1,7 +1,8 @@
+import 'dart:isolate';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'package:desktop_multi_window/desktop_multi_window.dart';
+import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -11,9 +12,14 @@ import '../dsp/dsp_analyzer.dart';
 import '../models/sound_asset.dart';
 import '../theme/studio_theme.dart';
 import '../widgets/split_import_button.dart';
+import 'eq_window.dart';
+import 'playlist_window.dart';
+import 'review_window.dart';
+import 'studio_bus.dart';
 import 'studio_ipc.dart';
 
-/// Master Winamp-style Capture HUD Deck (`window_manager`) & multi-window IPC coordinator.
+/// Master Winamp-style Capture HUD Deck (`window_manager`). PL, DSP and EQ are
+/// docked panels in this same window and talk to it through [StudioBus].
 class HudWindowApp extends StatefulWidget {
   final AudioCaptureBackend backend;
 
@@ -41,10 +47,13 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
   List<AnalyzedSegment> _segments = [];
   String? _selectedSegId;
 
-  // Docked Winamp sub-window IDs & visibility flags
+  // Docked panels (PL / DSP / EQ). A panel's id is set the first time it is
+  // shown; it then stays mounted (offstage while hidden) so it keeps its state.
   int? _playlistWinId;
   int? _inspectorWinId;
   int? _eqWinId;
+  Map<String, dynamic> _playlistInitPayload = const {};
+  Map<String, dynamic> _inspectorInitPayload = const {};
   bool _plVisible = false;
   bool _dspVisible = false;
   bool _eqPoppedOut = false;
@@ -54,7 +63,7 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
     super.initState();
     windowManager.addListener(this);
     _configureHudWindow();
-    DesktopMultiWindow.setMethodHandler(_handleSubWindowMessage);
+    StudioBus.register(StudioPanelIds.hud, _handleSubWindowMessage);
     _meterSub = widget.backend.meterDbfsStream.listen((v) {
       if (mounted) setState(() => _dbfs = v);
     });
@@ -69,8 +78,6 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
     await windowManager.ensureInitialized();
     const options = WindowOptions(
       size: Size(760, 100),
-      minimumSize: Size(680, 96),
-      maximumSize: Size(980, 120),
       center: false,
       backgroundColor: StudioColors.bgCanvas,
       skipTaskbar: false,
@@ -79,6 +86,7 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
     );
     await windowManager.waitUntilReadyToShow(options, () async {
       await windowManager.setAsFrameless();
+      await windowManager.setResizable(false);
       await windowManager.setPosition(WinampDockGeometry.hudOrigin);
       await windowManager.setAlwaysOnTop(true);
       await windowManager.show();
@@ -102,16 +110,17 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
   }
 
   Future<void> _broadcastWorkspace() async {
+    SegmentIpcCodec.retainOnly(_segments.map((s) => s.id));
     final payloadJson = jsonEncode(await _buildWorkspacePayload());
     if (_playlistWinId != null) {
-      await DesktopMultiWindow.invokeMethod(
+      await StudioBus.invokeMethod(
         _playlistWinId!,
         StudioIpcMethods.syncWorkspace,
         payloadJson,
       );
     }
     if (_inspectorWinId != null) {
-      await DesktopMultiWindow.invokeMethod(
+      await StudioBus.invokeMethod(
         _inspectorWinId!,
         StudioIpcMethods.syncWorkspace,
         payloadJson,
@@ -119,75 +128,87 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
     }
   }
 
+  // Panel layout inside the HUD window (logical pixels).
+  static const double _hudHeight = 100;
+  static const double _plWidth = 326;
+  static const double _rightWidth = 920;
+  static const double _panelHeight = 710;
+  static const double _eqHeight = 366;
+  static const double _dspWithEqHeight = 474;
+
+  bool get _rightColumnVisible => _dspVisible || _eqPoppedOut;
+
+  double get _rightX => _plVisible ? _plWidth : 0;
+
+  double get _dspHeight => _eqPoppedOut ? _dspWithEqHeight : _panelHeight;
+
+  Size _desiredWindowSize() {
+    if (!_plVisible && !_rightColumnVisible) return WinampDockGeometry.hudSize;
+    final width = math.max<double>(
+      WinampDockGeometry.hudSize.width,
+      (_plVisible ? _plWidth : 0.0) + (_rightColumnVisible ? _rightWidth : 0.0),
+    );
+    final rightHeight = _dspVisible
+        ? _dspHeight + (_eqPoppedOut ? _eqHeight : 0.0)
+        : (_eqPoppedOut ? _eqHeight : 0.0);
+    final panelsHeight = math.max<double>(_plVisible ? _panelHeight : 0.0, rightHeight);
+    return Size(width, _hudHeight + panelsHeight);
+  }
+
+  Future<void> _resizeForPanels() async {
+    await windowManager.setSize(_desiredWindowSize());
+  }
+
   Future<void> _ensurePlaylistWindow({bool show = true}) async {
     if (_playlistWinId == null) {
       final payload = await _buildWorkspacePayload();
-      payload['windowType'] = 'playlist';
-      payload['hudWindowId'] = 0;
-      final win = await DesktopMultiWindow.createWindow(jsonEncode(payload));
-      _playlistWinId = win.windowId;
-      await win.setFrame(
-        WinampDockGeometry.playlistOrigin & WinampDockGeometry.playlistSize,
-      );
-      await win.setTitle('SoundAsset Playlist · Loaded Cues');
-      if (show) await win.show();
-      if (mounted) setState(() => _plVisible = show);
-    } else if (show) {
-      await WindowController.fromWindowId(_playlistWinId!).show();
-      if (mounted) setState(() => _plVisible = true);
+      if (!mounted) return;
+      setState(() {
+        _playlistInitPayload = payload;
+        _playlistWinId = StudioPanelIds.playlist;
+        if (show) _plVisible = true;
+      });
+    } else if (show && !_plVisible) {
+      setState(() => _plVisible = true);
     }
+    await _resizeForPanels();
   }
 
   Future<void> _ensureInspectorWindow({bool show = true}) async {
     if (_inspectorWinId == null) {
       final payload = await _buildWorkspacePayload();
-      payload['windowType'] = 'inspector';
-      payload['hudWindowId'] = 0;
-      final win = await DesktopMultiWindow.createWindow(jsonEncode(payload));
-      _inspectorWinId = win.windowId;
-      await win.setFrame(
-        WinampDockGeometry.inspectorOrigin & WinampDockGeometry.inspectorSize,
-      );
-      await win.setTitle('SoundAsset DSP Studio · Review & Export');
-      if (show) await win.show();
-      if (mounted) setState(() => _dspVisible = show);
-    } else if (show) {
-      await WindowController.fromWindowId(_inspectorWinId!).show();
-      if (mounted) setState(() => _dspVisible = true);
+      if (!mounted) return;
+      setState(() {
+        _inspectorInitPayload = payload;
+        _inspectorWinId = StudioPanelIds.inspector;
+        if (show) _dspVisible = true;
+      });
+    } else if (show && !_dspVisible) {
+      setState(() => _dspVisible = true);
     }
+    await _resizeForPanels();
   }
 
-  Future<void> _ensureEqWindow({bool show = true}) async {
+  Future<void> _ensureEqWindow() async {
     if (_eqWinId == null) {
-      final payload = jsonEncode({
-        'windowType': 'eq',
-        'hudWindowId': 0,
-      });
-      final win = await DesktopMultiWindow.createWindow(payload);
-      _eqWinId = win.windowId;
-      await win.setFrame(
-        WinampDockGeometry.eqOrigin & WinampDockGeometry.eqSize,
-      );
-      await win.setTitle('Equalizer & Harmonic Wavetable Rack');
-      if (show) await win.show();
-    } else if (show) {
-      await WindowController.fromWindowId(_eqWinId!).show();
+      setState(() => _eqWinId = StudioPanelIds.eq);
     }
+    await _resizeForPanels();
   }
 
   Future<void> _togglePlaylistDock() async {
-    if (_plVisible && _playlistWinId != null) {
-      await WindowController.fromWindowId(_playlistWinId!).hide();
+    if (_plVisible) {
       setState(() => _plVisible = false);
+      await _resizeForPanels();
     } else {
       await _ensurePlaylistWindow(show: true);
     }
   }
 
   Future<void> _toggleInspectorDock() async {
-    if (_dspVisible && _inspectorWinId != null) {
-      await WindowController.fromWindowId(_inspectorWinId!).hide();
+    if (_dspVisible) {
       setState(() => _dspVisible = false);
+      await _resizeForPanels();
     } else {
       await _ensureInspectorWindow(show: true);
     }
@@ -197,12 +218,12 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
     final next = !_eqPoppedOut;
     setState(() => _eqPoppedOut = next);
     if (next) {
-      await _ensureEqWindow(show: true);
-    } else if (_eqWinId != null) {
-      await WindowController.fromWindowId(_eqWinId!).hide();
+      await _ensureEqWindow();
+    } else {
+      await _resizeForPanels();
     }
     if (_inspectorWinId != null) {
-      await DesktopMultiWindow.invokeMethod(
+      await StudioBus.invokeMethod(
         _inspectorWinId!,
         StudioIpcMethods.dockEqChanged,
         jsonEncode({'poppedOut': next}),
@@ -221,14 +242,14 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
       case StudioIpcMethods.selectCue:
         _selectedSegId = map['segId'] as String?;
         if (_playlistWinId != null && fromWindowId != _playlistWinId) {
-          await DesktopMultiWindow.invokeMethod(
+          await StudioBus.invokeMethod(
             _playlistWinId!,
             StudioIpcMethods.selectCue,
             argsStr,
           );
         }
         if (_inspectorWinId != null && fromWindowId != _inspectorWinId) {
-          await DesktopMultiWindow.invokeMethod(
+          await StudioBus.invokeMethod(
             _inspectorWinId!,
             StudioIpcMethods.selectCue,
             argsStr,
@@ -239,7 +260,7 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
       case StudioIpcMethods.playCueAction:
         await _ensureInspectorWindow(show: true);
         if (_inspectorWinId != null) {
-          await DesktopMultiWindow.invokeMethod(
+          await StudioBus.invokeMethod(
             _inspectorWinId!,
             StudioIpcMethods.playCueAction,
             argsStr,
@@ -249,7 +270,7 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
 
       case StudioIpcMethods.syncPlaybackState:
         if (_playlistWinId != null) {
-          await DesktopMultiWindow.invokeMethod(
+          await StudioBus.invokeMethod(
             _playlistWinId!,
             StudioIpcMethods.syncPlaybackState,
             argsStr,
@@ -280,7 +301,7 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
           _segments[idx] = seg;
         }
         if (_playlistWinId != null) {
-          await DesktopMultiWindow.invokeMethod(
+          await StudioBus.invokeMethod(
             _playlistWinId!,
             StudioIpcMethods.syncWorkspace,
             jsonEncode(await _buildWorkspacePayload()),
@@ -292,7 +313,8 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
         final incoming = (map['segments'] as List?) ?? const [];
         for (final item in incoming) {
           _segments.add(
-            await SegmentIpcCodec.decode(Map<String, dynamic>.from(item as Map)),
+            await SegmentIpcCodec.decode(
+                Map<String, dynamic>.from(item as Map)),
           );
         }
         _selectedSegId = map['selectId'] as String? ?? _selectedSegId;
@@ -303,12 +325,12 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
         final popped = map['poppedOut'] as bool? ?? false;
         if (mounted) setState(() => _eqPoppedOut = popped);
         if (popped) {
-          await _ensureEqWindow(show: true);
-        } else if (_eqWinId != null) {
-          await WindowController.fromWindowId(_eqWinId!).hide();
+          await _ensureEqWindow();
+        } else {
+          await _resizeForPanels();
         }
         if (_inspectorWinId != null && fromWindowId != _inspectorWinId) {
-          await DesktopMultiWindow.invokeMethod(
+          await StudioBus.invokeMethod(
             _inspectorWinId!,
             StudioIpcMethods.dockEqChanged,
             argsStr,
@@ -318,7 +340,7 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
 
       case StudioIpcMethods.syncEqSelection:
         if (_eqPoppedOut && _eqWinId != null) {
-          await DesktopMultiWindow.invokeMethod(
+          await StudioBus.invokeMethod(
             _eqWinId!,
             StudioIpcMethods.syncEqSelection,
             argsStr,
@@ -328,7 +350,7 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
 
       case StudioIpcMethods.eqAction:
         if (_inspectorWinId != null) {
-          await DesktopMultiWindow.invokeMethod(
+          await StudioBus.invokeMethod(
             _inspectorWinId!,
             StudioIpcMethods.eqAction,
             argsStr,
@@ -343,6 +365,7 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
             if (wType == 'playlist') _plVisible = false;
             if (wType == 'inspector') _dspVisible = false;
           });
+          await _resizeForPanels();
         }
         break;
     }
@@ -357,35 +380,43 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
     _lastRawBatch = batch;
     _sourceLabel = batch.sourceLabel;
 
-    final threshDbfs = _gateMode == 'auto'
-        ? -44.0
-        : (double.tryParse(_gateMode) ?? -44.0);
-    final slices = DspAnalyzer.segmentAudioBuffer(
-      batch.monoSamples,
-      batch.sampleRate,
-      options: SegmentationOptions(
-        silenceThresholdDbfs: threshDbfs,
-        minSilenceGapMs: _minGapMs,
-        minSegmentMs: 45,
-        adaptiveGate: _gateMode == 'auto',
-      ),
+    final threshDbfs =
+        _gateMode == 'auto' ? -44.0 : (double.tryParse(_gateMode) ?? -44.0);
+    // Segmentation + per-cue analysis is heavy (seconds to minutes for long
+    // captures, far longer in debug builds). Run it off the UI isolate so the
+    // HUD keeps painting. Only plain locals are captured by the closure.
+    final samples = batch.monoSamples;
+    final sampleRate = batch.sampleRate;
+    final options = SegmentationOptions(
+      silenceThresholdDbfs: threshDbfs,
+      minSilenceGapMs: _minGapMs,
+      minSegmentMs: 45,
+      adaptiveGate: _gateMode == 'auto',
     );
-
     final stamp = DateTime.now().millisecondsSinceEpoch % 10000;
-    final nextSegs = <AnalyzedSegment>[];
-    for (var i = 0; i < slices.length; i++) {
-      final sl = slices[i];
-      nextSegs.add(DspAnalyzer.analyzeSingleSegment(
-        sl.samples,
-        batch.sampleRate,
-        id: 'captured-sound-$stamp-${i + 1}',
-        label: 'Segment ${i + 1} (${sl.startSec.toStringAsFixed(2)}s)',
-        startSec: sl.startSec,
-        endSec: sl.endSec,
-        silenceBeforeMs: sl.silenceBeforeMs,
-        origin: origin,
-      ));
-    }
+    final nextSegs = await Isolate.run(() {
+      final slices = DspAnalyzer.segmentAudioBuffer(
+        samples,
+        sampleRate,
+        options: options,
+      );
+      final segs = <AnalyzedSegment>[];
+      for (var i = 0; i < slices.length; i++) {
+        final sl = slices[i];
+        segs.add(DspAnalyzer.analyzeSingleSegment(
+          sl.samples,
+          sampleRate,
+          id: 'captured-sound-$stamp-${i + 1}',
+          label: 'Segment ${i + 1} (${sl.startSec.toStringAsFixed(2)}s)',
+          startSec: sl.startSec,
+          endSec: sl.endSec,
+          silenceBeforeMs: sl.silenceBeforeMs,
+          origin: origin,
+        ));
+      }
+      return segs;
+    });
+    if (!mounted) return;
 
     _segments = nextSegs;
     _selectedSegId = nextSegs.isNotEmpty ? nextSegs.first.id : null;
@@ -489,6 +520,7 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
     _meterSub?.cancel();
     _stateSub?.cancel();
     windowManager.removeListener(this);
+    StudioBus.unregister(StudioPanelIds.hud, _handleSubWindowMessage);
     super.dispose();
   }
 
@@ -500,7 +532,79 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
       theme: StudioTheme.darkTheme(),
       home: Scaffold(
         backgroundColor: StudioColors.bgCanvas,
-        body: Container(
+        body: Stack(
+          children: [
+            Positioned(
+              key: const ValueKey('hud-deck'),
+              left: 0,
+              top: 0,
+              right: 0,
+              height: _hudHeight,
+              child: _buildDeck(normLevel),
+            ),
+            ..._buildPanels(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _buildPanels() {
+    Widget panel(String key, Rect rect, bool visible, Widget child) {
+      return Positioned.fromRect(
+        key: ValueKey(key),
+        rect: rect,
+        child: Offstage(
+          offstage: !visible,
+          child: TickerMode(enabled: visible, child: child),
+        ),
+      );
+    }
+
+    return [
+      if (_playlistWinId != null)
+        panel(
+          'panel-playlist',
+          const Rect.fromLTWH(0, _hudHeight, _plWidth, _panelHeight),
+          _plVisible,
+          PlaylistWindowApp(
+            windowId: _playlistWinId!,
+            hudWindowId: StudioPanelIds.hud,
+            initialPayload: _playlistInitPayload,
+          ),
+        ),
+      if (_inspectorWinId != null)
+        panel(
+          'panel-inspector',
+          Rect.fromLTWH(_rightX, _hudHeight, _rightWidth, _dspHeight),
+          _dspVisible,
+          ReviewWindowApp(
+            windowId: _inspectorWinId!,
+            hudWindowId: StudioPanelIds.hud,
+            initialPayload: _inspectorInitPayload,
+          ),
+        ),
+      if (_eqWinId != null)
+        panel(
+          'panel-eq',
+          Rect.fromLTWH(
+            _rightX,
+            _hudHeight + (_dspVisible ? _dspHeight : 0),
+            _rightWidth,
+            _eqHeight,
+          ),
+          _eqPoppedOut,
+          EqWindowApp(
+            windowId: _eqWinId!,
+            hudWindowId: StudioPanelIds.hud,
+            initialPayload: const {},
+          ),
+        ),
+    ];
+  }
+
+  Widget _buildDeck(double normLevel) {
+    return Container(
           decoration: BoxDecoration(
             color: StudioColors.bgRack,
             border: Border.all(color: StudioColors.borderControl, width: 1),
@@ -638,9 +742,8 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
                         ),
                         const SizedBox(width: 8),
                         FilledButton.icon(
-                          onPressed: _state == CaptureState.stopping
-                              ? null
-                              : _onStop,
+                          onPressed:
+                              _state == CaptureState.stopping ? null : _onStop,
                           style: FilledButton.styleFrom(
                             backgroundColor: StudioColors.rose,
                             foregroundColor: Colors.white,
@@ -671,8 +774,6 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
               ),
             ],
           ),
-        ),
-      ),
-    );
+        );
   }
 }

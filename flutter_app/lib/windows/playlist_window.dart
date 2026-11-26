@@ -1,11 +1,10 @@
 import 'dart:convert';
-import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:window_manager/window_manager.dart';
 import '../dsp/dsp_analyzer.dart';
 import '../models/sound_asset.dart';
 import '../theme/studio_theme.dart';
+import 'studio_bus.dart';
 import 'studio_ipc.dart';
 
 class PlaylistWindowApp extends StatefulWidget {
@@ -36,15 +35,10 @@ class _PlaylistWindowAppState extends State<PlaylistWindowApp> {
   @override
   void initState() {
     super.initState();
-    _configureFrameless();
     _applyWorkspacePayload(widget.initialPayload);
-    DesktopMultiWindow.setMethodHandler(_handleMethodCall);
+    StudioBus.register(widget.windowId, _handleMethodCall);
   }
 
-  Future<void> _configureFrameless() async {
-    await windowManager.ensureInitialized();
-    await windowManager.setAsFrameless();
-  }
 
   Future<void> _applyWorkspacePayload(Map<String, dynamic> payload) async {
     final segList = (payload['segments'] as List?) ?? const [];
@@ -84,10 +78,11 @@ class _PlaylistWindowAppState extends State<PlaylistWindowApp> {
   }
 
   Future<void> _sendToHud(String method, Map<String, dynamic> data) async {
-    await DesktopMultiWindow.invokeMethod(
+    await StudioBus.invokeMethod(
       widget.hudWindowId,
       method,
       jsonEncode(data),
+      widget.windowId,
     );
   }
 
@@ -130,6 +125,12 @@ class _PlaylistWindowAppState extends State<PlaylistWindowApp> {
     if (confirmed == true) {
       await _sendToHud(StudioIpcMethods.clearCues, {});
     }
+  }
+
+  @override
+  void dispose() {
+    StudioBus.unregister(widget.windowId, _handleMethodCall);
+    super.dispose();
   }
 
   @override
@@ -199,7 +200,6 @@ class _PlaylistWindowAppState extends State<PlaylistWindowApp> {
                       await _sendToHud(StudioIpcMethods.windowClosed, {
                         'windowType': 'playlist',
                       });
-                      await WindowController.fromWindowId(widget.windowId).hide();
                     },
                     child: const Icon(
                       Icons.close,

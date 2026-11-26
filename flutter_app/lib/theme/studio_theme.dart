@@ -158,7 +158,8 @@ class WinampDeckHeader extends StatelessWidget {
       ),
     );
 
-    return draggable ? DragToMoveArea(child: bar) : bar;
+    if (!draggable) return bar;
+    return DragToMoveArea(child: bar);
   }
 }
 

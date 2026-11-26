@@ -3,12 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
-import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_soloud/flutter_soloud.dart';
-import 'package:window_manager/window_manager.dart';
 import '../dsp/dsp_analyzer.dart';
 import '../dsp/sound_engine_synth.dart';
 import '../models/sound_asset.dart';
@@ -16,6 +14,7 @@ import '../theme/studio_theme.dart';
 import '../widgets/track_equalizer_panel.dart';
 import '../widgets/waveform_pitch_canvas.dart';
 import '../widgets/wavetable_panel.dart';
+import 'studio_bus.dart';
 import 'studio_ipc.dart';
 
 enum AuditionSource { rawTrimmed, synthesizedPreview }
@@ -68,16 +67,12 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
   @override
   void initState() {
     super.initState();
-    _configureFrameless();
-    _initSoLoud();
+    // SoLoud is initialised lazily on first playback (_playSegment) rather than
+    // when the pop-out engine starts.
     _applyWorkspacePayload(widget.initialPayload);
-    DesktopMultiWindow.setMethodHandler(_handleMethodCall);
+    StudioBus.register(widget.windowId, _handleMethodCall);
   }
 
-  Future<void> _configureFrameless() async {
-    await windowManager.ensureInitialized();
-    await windowManager.setAsFrameless();
-  }
 
   Future<void> _initSoLoud() async {
     try {
@@ -227,10 +222,11 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
   }
 
   Future<void> _sendToHud(String method, Map<String, dynamic> data) async {
-    await DesktopMultiWindow.invokeMethod(
+    await StudioBus.invokeMethod(
       widget.hudWindowId,
       method,
       jsonEncode(data),
+      widget.windowId,
     );
   }
 
@@ -760,6 +756,7 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
 
   @override
   void dispose() {
+    StudioBus.unregister(widget.windowId, _handleMethodCall);
     _playheadTimer?.cancel();
     _customFpsCtrl.dispose();
     super.dispose();
@@ -809,7 +806,6 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
                       await _sendToHud(StudioIpcMethods.windowClosed, {
                         'windowType': 'inspector',
                       });
-                      await WindowController.fromWindowId(widget.windowId).hide();
                     },
                     child: const Icon(
                       Icons.close,

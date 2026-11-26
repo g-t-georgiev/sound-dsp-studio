@@ -20,9 +20,21 @@ Orchestrated with `window_manager` and `desktop_multi_window` in matching obsidi
 
 ## Running Locally on Windows 11
 
+Prerequisites: Flutter (stable) with Windows desktop support, Visual Studio 2022 with the "Desktop development with C++" workload, and Rust via rustup (`x86_64-pc-windows-msvc`).
+
 ```bash
 cd flutter_app
 flutter pub get
-flutter_rust_bridge_codegen generate
 flutter run -d windows
 ```
+
+The Rust crate in `rust/` is compiled and bundled automatically by the `rust_builder/` plugin (cargokit) during `flutter build windows` / `flutter run`. The generated bridge code (`lib/src/rust/`, `rust/src/frb_generated.rs`) is committed; after changing anything under `rust/src/api/`, regenerate it with:
+
+```bash
+cargo install flutter_rust_bridge_codegen --version 2.13.0 --locked
+flutter_rust_bridge_codegen generate
+```
+
+The codegen and the `flutter_rust_bridge` Dart/Rust packages must stay on the same version (pinned to 2.13.0).
+
+CI builds the Windows release on every push touching `flutter_app/` (`.github/workflows/flutter-windows.yml`) and uploads the runnable folder as an artifact.

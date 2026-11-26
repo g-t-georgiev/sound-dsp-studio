@@ -1,5 +1,5 @@
 name: sound_asset_studio
-description: Cross-platform Flutter desktop audio capture & SoundAsset DSP analyzer (Windows 11 WASAPI loopback/mic + Rust DSP + multi-window HUD).
+description: Cross-platform Flutter desktop audio capture & SoundAsset DSP analyzer (Windows 11 WASAPI loopback/mic + Rust DSP + docked PL/DSP/EQ panels).
 publish_to: "none"
 version: 1.0.0+1
 
@@ -10,10 +10,11 @@ dependencies:
   flutter:
     sdk: flutter
   window_manager: ^0.4.3
-  desktop_multi_window: ^0.2.1
   file_picker: ^8.1.4
   path_provider: ^2.1.5
-  flutter_rust_bridge: ^2.6.0
+  flutter_rust_bridge: 2.13.0
+  rust_lib_sound_asset_studio:
+    path: rust_builder
   flutter_soloud: ^2.1.5
 
 dev_dependencies:
@@ -23,3 +24,4 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+

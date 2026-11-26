@@ -1,13 +1,12 @@
 import 'dart:convert';
-import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:window_manager/window_manager.dart';
 import '../dsp/dsp_analyzer.dart';
 import '../models/sound_asset.dart';
 import '../theme/studio_theme.dart';
 import '../widgets/track_equalizer_panel.dart';
 import '../widgets/wavetable_panel.dart';
+import 'studio_bus.dart';
 import 'studio_ipc.dart';
 
 /// Pop-out Winamp Equalizer & Harmonic Wavetable Rack synchronized with ReviewWindow.
@@ -38,15 +37,10 @@ class _EqWindowAppState extends State<EqWindowApp> {
   @override
   void initState() {
     super.initState();
-    _configureFrameless();
     _applyPayload(widget.initialPayload);
-    DesktopMultiWindow.setMethodHandler(_handleMethodCall);
+    StudioBus.register(widget.windowId, _handleMethodCall);
   }
 
-  Future<void> _configureFrameless() async {
-    await windowManager.ensureInitialized();
-    await windowManager.setAsFrameless();
-  }
 
   Future<void> _applyPayload(Map<String, dynamic> payload) async {
     AnalyzedSegment? seg;
@@ -76,11 +70,18 @@ class _EqWindowAppState extends State<EqWindowApp> {
   }
 
   Future<void> _emitEqAction(String action, Map<String, dynamic> data) async {
-    await DesktopMultiWindow.invokeMethod(
+    await StudioBus.invokeMethod(
       widget.hudWindowId,
       StudioIpcMethods.eqAction,
       jsonEncode({'action': action, ...data}),
+      widget.windowId,
     );
+  }
+
+  @override
+  void dispose() {
+    StudioBus.unregister(widget.windowId, _handleMethodCall);
+    super.dispose();
   }
 
   @override
@@ -109,23 +110,23 @@ class _EqWindowAppState extends State<EqWindowApp> {
                     active: true,
                     tooltip: 'Dock Equalizer & Wavetable back inside DSP Studio',
                     onPressed: () async {
-                      await DesktopMultiWindow.invokeMethod(
+                      await StudioBus.invokeMethod(
                         widget.hudWindowId,
                         StudioIpcMethods.dockEqChanged,
                         jsonEncode({'poppedOut': false}),
+                        widget.windowId,
                       );
-                      await WindowController.fromWindowId(widget.windowId).hide();
                     },
                   ),
                   const SizedBox(width: 8),
                   InkWell(
                     onTap: () async {
-                      await DesktopMultiWindow.invokeMethod(
+                      await StudioBus.invokeMethod(
                         widget.hudWindowId,
                         StudioIpcMethods.dockEqChanged,
                         jsonEncode({'poppedOut': false}),
+                        widget.windowId,
                       );
-                      await WindowController.fromWindowId(widget.windowId).hide();
                     },
                     child: const Icon(
                       Icons.close,

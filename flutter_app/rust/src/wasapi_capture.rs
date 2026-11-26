@@ -2,16 +2,16 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex,
 };
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
+#[cfg(windows)]
+use std::thread;
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-use wasapi::{
-    initialize_mta, AudioClient, DeviceEnumerator, Direction, SampleType, ShareMode, StreamMode,
-    WaveFormat,
-};
+use wasapi::{initialize_mta, BufferInfo, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
-pub struct CaptureSession {
+pub struct RawCapture {
     pub sample_rate: u32,
     pub samples: Vec<f32>,
 }
@@ -68,7 +68,7 @@ impl WasapiCaptureController {
                 Direction::Capture
             };
             let device = enumerator
-                .get_default_device(&direction)
+                .get_default_device(direction)
                 .expect("No default WASAPI audio device");
             let mut audio_client = device
                 .get_iaudioclient()
@@ -80,18 +80,15 @@ impl WasapiCaptureController {
             sr_out.store(sr, Ordering::SeqCst);
 
             let desired_format =
-                WaveFormat::new(32, 32, &SampleType::Float, sr as usize, channels, None);
+                WaveFormat::new(32, 32, SampleType::Float, sr as usize, channels, None);
             let mode = StreamMode::EventsShared {
                 autoconvert: true,
                 buffer_duration_hns: 200_000, // 20 ms
             };
             audio_client
-                .initialize_client(
-                    &desired_format,
-                    &Direction::Capture,
-                    &ShareMode::Shared,
-                    &mode,
-                )
+                // Opening a Render endpoint with Direction::Capture makes wasapi-rs
+                // set AUDCLNT_STREAMFLAGS_LOOPBACK.
+                .initialize_client(&desired_format, Direction::Capture, mode, None)
                 .expect("WASAPI initialize_client failed");
 
             let event_handle = audio_client.set_get_eventhandle().expect("event handle");
@@ -120,7 +117,8 @@ impl WasapiCaptureController {
                         let gap_frames = (elapsed.as_secs_f64() * sr as f64).floor() as usize;
                         if gap_frames > 0 && !is_paused {
                             let mut guard = buffer.lock().unwrap();
-                            guard.resize(guard.len() + gap_frames, 0.0);
+                            let len = guard.len();
+                            guard.resize(len + gap_frames, 0.0);
                             peak_bits.store((-90.0_f32).to_bits(), Ordering::Relaxed);
                         }
                         last_packet_end += Duration::from_secs_f64(gap_frames as f64 / sr as f64);
@@ -137,7 +135,7 @@ impl WasapiCaptureController {
                     let mut chunk = vec![0u8; next as usize * channels * 4];
                     let (read_n, _flags) = capture_client
                         .read_from_device(&mut chunk)
-                        .unwrap_or((0, Default::default()));
+                        .unwrap_or((0, BufferInfo::none()));
                     if read_n > 0 {
                         raw_bytes.extend_from_slice(&chunk[..read_n as usize * channels * 4]);
                         frames_read += read_n as usize;
@@ -151,7 +149,8 @@ impl WasapiCaptureController {
                         let missing = ((elapsed - packet_dur).as_secs_f64() * sr as f64).round() as usize;
                         if missing > 0 {
                             let mut guard = buffer.lock().unwrap();
-                            guard.resize(guard.len() + missing, 0.0);
+                            let len = guard.len();
+                            guard.resize(len + missing, 0.0);
                         }
                     }
                     last_packet_end = now;
@@ -190,11 +189,11 @@ impl WasapiCaptureController {
         Err("WASAPI capture is only available on Windows 11".to_string())
     }
 
-    pub fn stop(&mut self) -> CaptureSession {
+    pub fn stop(&mut self) -> RawCapture {
         self.stop_internal();
         let sr = self.sample_rate.load(Ordering::SeqCst);
         let samples = std::mem::take(&mut *self.buffer.lock().unwrap());
-        CaptureSession {
+        RawCapture {
             sample_rate: sr,
             samples,
         }
