@@ -168,8 +168,10 @@ export function encodeWav16BitPcm(samples: Float32Array, sampleRate: number): Bl
 
   let offset = 44;
   for (let i = 0; i < samples.length; i++) {
-    const clamped = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+    // Mirror the decoder's symmetric 1/32768 scale and round, so decode -> encode
+    // reproduces 16-bit input exactly; +1.0 saturates to 32767.
+    const scaled = Math.round(samples[i] * 0x8000);
+    view.setInt16(offset, Math.max(-0x8000, Math.min(0x7fff, scaled)), true);
     offset += 2;
   }
 
