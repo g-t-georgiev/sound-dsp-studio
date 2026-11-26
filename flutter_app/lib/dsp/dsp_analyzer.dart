@@ -1199,7 +1199,11 @@ class DspAnalyzer {
         }
       }
 
-      while (candidates.length < 3) {
+      // Each pass must consume the winning peak or the loop can spin forever:
+      // a rejected candidate's harmonics are suppressed at its *resolved* hz,
+      // which may not touch bestBin. Clear bestBin itself and cap the passes.
+      var passes = 0;
+      while (candidates.length < 3 && passes++ < 12) {
         if (candidates.isNotEmpty) {
           var remE = 0.0;
           for (var b = minBin; b < flatMaxBin; b++) {
@@ -1296,6 +1300,11 @@ class DspAnalyzer {
           }
         }
         suppressHarmonics(hz);
+        for (var k = math.max(0, bestBin - 2);
+            k <= math.min(residual.length - 1, bestBin + 2);
+            k++) {
+          residual[k] = 0.0;
+        }
       }
 
       candidates.sort((a, b) => a.hz.compareTo(b.hz));
