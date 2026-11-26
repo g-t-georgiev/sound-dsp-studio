@@ -23,6 +23,11 @@ class WindowControllerMainImpl extends WindowController {
   }
 
   @override
+  Future<void> startDragging() {
+    return _channel.invokeMethod('startDragging', _id);
+  }
+
+  @override
   Future<void> hide() {
     return _channel.invokeMethod('hide', _id);
   }

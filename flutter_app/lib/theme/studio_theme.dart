@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:window_manager/window_manager.dart';
 
 /// Shared visual design tokens matching the Web Companion (`src/App.tsx` & `src/components/`)
@@ -158,8 +159,21 @@ class WinampDeckHeader extends StatelessWidget {
       ),
     );
 
-    return draggable ? DragToMoveArea(child: bar) : bar;
+    if (!draggable) return bar;
+    final subId = StudioWindowContext.subWindowId;
+    if (subId == null) return DragToMoveArea(child: bar);
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onPanStart: (_) => WindowController.fromWindowId(subId).startDragging(),
+      child: bar,
+    );
   }
+}
+
+/// Which engine this isolate drives. `null` = the main HUD window (uses
+/// window_manager); otherwise the desktop_multi_window id of a pop-out.
+class StudioWindowContext {
+  static int? subWindowId;
 }
 
 /// Compact Winamp dock toggle badge button (`[PL]`, `[DSP]`, `[EQ]`) matching Web styling.

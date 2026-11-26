@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:window_manager/window_manager.dart';
 import '../dsp/dsp_analyzer.dart';
 import '../models/sound_asset.dart';
 import '../theme/studio_theme.dart';
@@ -38,15 +37,13 @@ class _EqWindowAppState extends State<EqWindowApp> {
   @override
   void initState() {
     super.initState();
-    _configureFrameless();
+    // Pop-outs are borderless natively (third_party/desktop_multi_window);
+    // window_manager must only be used from the main HUD engine.
+    StudioWindowContext.subWindowId = widget.windowId;
     _applyPayload(widget.initialPayload);
     DesktopMultiWindow.setMethodHandler(_handleMethodCall);
   }
 
-  Future<void> _configureFrameless() async {
-    await windowManager.ensureInitialized();
-    await windowManager.setAsFrameless();
-  }
 
   Future<void> _applyPayload(Map<String, dynamic> payload) async {
     AnalyzedSegment? seg;

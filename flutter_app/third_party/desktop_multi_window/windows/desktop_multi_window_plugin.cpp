@@ -65,6 +65,11 @@ void DesktopMultiWindowPlugin::HandleMethodCall(
     MultiWindowManager::Instance()->Hide(window_id);
     result->Success();
     return;
+  } else if (method_call.method_name() == "startDragging") {
+    auto window_id = method_call.arguments()->LongValue();
+    MultiWindowManager::Instance()->StartDragging(window_id);
+    result->Success();
+    return;
   } else if (method_call.method_name() == "close") {
     auto window_id = method_call.arguments()->LongValue();
     MultiWindowManager::Instance()->Close(window_id);

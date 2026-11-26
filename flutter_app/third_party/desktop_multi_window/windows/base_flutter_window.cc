@@ -94,6 +94,15 @@ void BaseFlutterWindow::Show() {
 
 }
 
+void BaseFlutterWindow::StartDragging() {
+  auto handle = GetWindowHandle();
+  if (!handle) {
+    return;
+  }
+  ReleaseCapture();
+  SendMessage(handle, WM_SYSCOMMAND, SC_MOVE | HTCAPTION, 0);
+}
+
 void BaseFlutterWindow::Hide() {
   auto handle = GetWindowHandle();
   if (!handle) {

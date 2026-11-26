@@ -24,6 +24,7 @@ class MultiWindowManager : public std::enable_shared_from_this<MultiWindowManage
   void AttachFlutterMainWindow(HWND main_window_handle, std::unique_ptr<WindowChannel> window_channel);
 
   void Show(int64_t id);
+  void StartDragging(int64_t id);
 
   void Hide(int64_t id);
 

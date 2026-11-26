@@ -8,7 +8,6 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_soloud/flutter_soloud.dart';
-import 'package:window_manager/window_manager.dart';
 import '../dsp/dsp_analyzer.dart';
 import '../dsp/sound_engine_synth.dart';
 import '../models/sound_asset.dart';
@@ -68,17 +67,15 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
   @override
   void initState() {
     super.initState();
-    _configureFrameless();
+    // Pop-outs are borderless natively (third_party/desktop_multi_window);
+    // window_manager must only be used from the main HUD engine.
+    StudioWindowContext.subWindowId = widget.windowId;
     // SoLoud is initialised lazily on first playback (_playSegment) rather than
     // when the pop-out engine starts.
     _applyWorkspacePayload(widget.initialPayload);
     DesktopMultiWindow.setMethodHandler(_handleMethodCall);
   }
 
-  Future<void> _configureFrameless() async {
-    await windowManager.ensureInitialized();
-    await windowManager.setAsFrameless();
-  }
 
   Future<void> _initSoLoud() async {
     try {

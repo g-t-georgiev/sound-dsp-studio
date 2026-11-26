@@ -16,6 +16,7 @@ class BaseFlutterWindow {
   virtual WindowChannel *GetWindowChannel() = 0;
 
   void Show();
+  void StartDragging();
 
   void Hide();
 

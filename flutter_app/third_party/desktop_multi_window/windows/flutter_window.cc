@@ -89,7 +89,10 @@ FlutterWindow::FlutterWindow(
   scale_factor_ = dpi / 96.0;
 
   HWND window_handle = CreateWindow(
-      kFlutterWindowClassName, L"", WS_OVERLAPPEDWINDOW,
+      // sound_asset_studio patch: borderless pop-outs (was WS_OVERLAPPEDWINDOW;
+      // the app used window_manager.setAsFrameless, which is not safe to use
+      // from several engines because of a static method channel).
+      kFlutterWindowClassName, L"", WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
       Scale(target_point.x, scale_factor_), Scale(target_point.y, scale_factor_),
       Scale(1280, scale_factor_), Scale(720, scale_factor_),
       nullptr, nullptr, GetModuleHandle(nullptr), this);

@@ -27,6 +27,9 @@ abstract class WindowController {
   /// Hide the window.
   Future<void> hide();
 
+  /// Start a native window move (Windows only; local patch).
+  Future<void> startDragging();
+
   /// Set the window frame rect.
   Future<void> setFrame(Rect frame);
 
