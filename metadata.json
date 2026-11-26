@@ -1,0 +1,6 @@
+{
+  "name": "SoundAsset DSP Studio",
+  "description": "Cross-platform audio capture, multi-voice DSP analyzer, 32-step wavetable extractor, and SoundEngine asset exporter.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

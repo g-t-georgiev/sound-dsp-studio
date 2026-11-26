@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "siren-eyes",
+  "name": "Eaten Ghost Eyes Siren",
+  "kind": "loop",
+  "wave": "soft",
+  "level": 0.06,
+  "loopMode": "lfo",
+  "timing": {
+    "fpsBasis": 60.60606,
+    "lockToFps": false
+  },
+  "lfo": {
+    "shape": "sawtooth_down",
+    "loHz": 600,
+    "hiHz": 2650,
+    "rateHz": 3.8
+  }
+}

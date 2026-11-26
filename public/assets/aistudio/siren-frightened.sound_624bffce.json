@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "siren-frightened",
+  "name": "Frightened Ghost Siren",
+  "kind": "loop",
+  "wave": "soft",
+  "level": 0.08,
+  "loopMode": "lfo",
+  "timing": {
+    "fpsBasis": 60.60606,
+    "lockToFps": false
+  },
+  "lfo": {
+    "shape": "sawtooth_up",
+    "loHz": 470,
+    "hiHz": 2420,
+    "rateHz": 7.5
+  }
+}

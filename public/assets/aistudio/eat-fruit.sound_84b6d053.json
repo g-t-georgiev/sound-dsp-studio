@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "id": "eat-fruit",
+  "name": "Eat Fruit",
+  "kind": "sequence",
+  "durationSec": 0.43,
+  "tracks": [
+    {
+      "id": "sweep",
+      "wave": "soft",
+      "level": 0.2,
+      "events": [
+        {
+          "delaySec": 0,
+          "sweep": [
+            [0, 720],
+            [0.22, 150],
+            [0.43, 880]
+          ]
+        }
+      ]
+    }
+  ]
+}

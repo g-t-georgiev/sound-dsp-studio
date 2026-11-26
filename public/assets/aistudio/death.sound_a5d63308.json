@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "id": "death",
+  "name": "Pac-Man Death",
+  "kind": "sequence",
+  "durationSec": 1.5,
+  "tracks": [
+    {
+      "id": "wobble",
+      "name": "Descending Wobble",
+      "wave": "buzz",
+      "level": 0.2,
+      "events": [
+        {
+          "delaySec": 0,
+          "sweep": [
+            [0, 780],
+            [0.12, 677],
+            [0.25, 834],
+            [0.37, 620],
+            [0.5, 777],
+            [0.62, 563],
+            [0.75, 720],
+            [0.87, 506],
+            [1, 663],
+            [1.12, 449]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "chirps",
+      "name": "Rising Tail Chirps",
+      "wave": "soft",
+      "level": 0.2,
+      "events": [
+        {
+          "delaySec": 1.12,
+          "sweep": [
+            [0, 200],
+            [0.17, 2300]
+          ]
+        },
+        {
+          "delaySec": 1.31,
+          "sweep": [
+            [0, 200],
+            [0.17, 2300]
+          ]
+        }
+      ]
+    }
+  ]
+}

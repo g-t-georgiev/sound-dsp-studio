@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "id": "captured-sound-2-3",
+  "name": "Looping Tone 3",
+  "kind": "loop",
+  "wave": "buzz",
+  "level": 0.156,
+  "loopMode": "lfo",
+  "timing": {
+    "fpsBasis": 60.60606,
+    "lockToFps": true
+  },
+  "lfo": {
+    "shape": "triangle",
+    "loHz": 190,
+    "hiHz": 772,
+    "periodSec": 0.198,
+    "rateHz": 5.0505,
+    "framesPerCycle": 12
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "siren-normal-4",
+  "name": "Normal Siren Stage 4",
+  "kind": "loop",
+  "wave": "soft",
+  "level": 0.07,
+  "loopMode": "lfo",
+  "timing": {
+    "fpsBasis": 60.60606,
+    "lockToFps": false
+  },
+  "lfo": {
+    "shape": "triangle",
+    "loHz": 900,
+    "hiHz": 1680,
+    "periodSec": 0.27
+  }
+}

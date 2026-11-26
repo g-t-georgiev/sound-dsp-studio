@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "id": "coin",
+  "name": "Coin Insert",
+  "kind": "sequence",
+  "durationSec": 0.26,
+  "tracks": [
+    {
+      "id": "dip",
+      "wave": "buzz",
+      "level": 0.2,
+      "events": [
+        {
+          "delaySec": 0,
+          "sweep": [
+            [0, 300],
+            [0.13, 150],
+            [0.26, 300]
+          ]
+        }
+      ]
+    }
+  ]
+}
