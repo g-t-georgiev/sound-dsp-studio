@@ -207,11 +207,11 @@ describe("spectralFlatness", () => {
     expect(spectralFlatness(new Float32Array(4).fill(1), 8)).toBe(0);
   });
 
-  // KNOWN BUG: the `arithMean <= eps` guard is meant to return 0 for silence, but
-  // summing 1e-12 epsilons rounds arithMean just above eps, so an all-zero spectrum
-  // scores 1.0 (maximally noise-like). Remove `.fails` once the guard is fixed.
-  it.fails("returns 0 for an all-zero (silent) spectrum", () => {
+  // Regression: summing the 1e-12 padding used to round arithMean just above eps,
+  // so silence scored 1.0 (maximally noise-like).
+  it("returns 0 for an all-zero (silent) spectrum", () => {
     expect(spectralFlatness(new Float32Array(64))).toBe(0);
+    expect(spectralFlatness(new Float32Array(2048), 2, 1500)).toBe(0);
   });
 });
 

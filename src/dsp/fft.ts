@@ -193,16 +193,21 @@ export function spectralFlatness(mag: Float32Array, minBin = 2, maxBin?: number)
   if (end <= minBin) return 0;
   let logSum = 0;
   let arithSum = 0;
+  let rawPowerSum = 0;
   const count = end - minBin;
   const eps = 1e-12;
   for (let i = minBin; i < end; i++) {
-    const p = mag[i] * mag[i] + eps;
+    const raw = mag[i] * mag[i];
+    const p = raw + eps;
+    rawPowerSum += raw;
     logSum += Math.log(p);
     arithSum += p;
   }
+  // Test the un-padded power: summing `eps` terms can round arithMean just above
+  // eps, which used to make an all-zero (silent) spectrum score as maximally flat.
+  if (rawPowerSum / count <= eps) return 0;
   const geoMean = Math.exp(logSum / count);
   const arithMean = arithSum / count;
-  if (arithMean <= eps) return 0;
   return Math.max(0, Math.min(1, geoMean / arithMean));
 }
 

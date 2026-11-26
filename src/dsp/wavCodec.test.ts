@@ -98,7 +98,7 @@ describe("encodeWav16BitPcm", () => {
     const v = new DataView(await blobBytes(blob));
     const s = (i: number) => v.getInt16(44 + i * 2, true);
     expect([s(0), s(1), s(2), s(3), s(4)]).toEqual([32767, -32768, 0, 32767, -32768]);
-    expect(s(5)).toBe(16383);
+    expect(s(5)).toBe(16384);
     expect(s(6)).toBe(-16384);
   });
 
@@ -112,15 +112,15 @@ describe("encodeWav16BitPcm", () => {
 });
 
 describe("decodeAudioFile: RIFF/WAVE parsing", () => {
-  it("round-trips encodeWav16BitPcm within two LSBs", async () => {
+  it("round-trips encodeWav16BitPcm within half an LSB", async () => {
     const original = sine(997, 48000, 0.05, 0.9);
     const decoded = await decodeAudioFile(await blobBytes(encodeWav16BitPcm(original, 48000)));
     expect(decoded).toMatchObject({ sampleRate: 48000, channels: 1, bitDepth: 16 });
     expect(decoded.samples).toHaveLength(original.length);
     expect(decoded.durationSec).toBeCloseTo(0.05, 6);
     for (let i = 0; i < original.length; i++) {
-      // Up to 1 LSB from truncation plus the 32767-vs-32768 scale mismatch.
-      expect(Math.abs(decoded.samples[i] - original[i])).toBeLessThanOrEqual(2 / 32768);
+      // Rounding to the nearest step leaves at most half an LSB of error.
+      expect(Math.abs(decoded.samples[i] - original[i])).toBeLessThanOrEqual(0.5 / 32768 + 1e-9);
     }
   });
 
@@ -362,24 +362,12 @@ describe("decodeAudioFile: sample captures", () => {
     "captured-sound-1-1-synth",
     "captured-sound-3-1-synth",
     "captured-sound-untangle-2-2-synth",
-  ])("%s re-encodes to the same header and within one LSB per sample", async (prefix) => {
+  ])("%s re-encodes bit-exactly", async (prefix) => {
     const original = readFixtureArrayBuffer(prefix, ".wav");
     const decoded = await decodeAudioFile(original);
     const reencoded = await blobBytes(encodeWav16BitPcm(decoded.samples, decoded.sampleRate));
     expect(reencoded.byteLength).toBe(original.byteLength);
     expect(new Uint8Array(reencoded, 0, 44)).toEqual(new Uint8Array(original, 0, 44));
-    const a = new Int16Array(original.slice(44));
-    const b = new Int16Array(reencoded.slice(44));
-    for (let i = 0; i < a.length; i++) expect(Math.abs(a[i] - b[i])).toBeLessThanOrEqual(1);
-  });
-
-  // KNOWN BUG: decode divides by 32768 but encode multiplies positives by 32767 and
-  // truncates, so decode -> encode lowers every positive sample by 1 LSB instead of
-  // reproducing the file. Remove `.fails` once the encoder rounds / uses a symmetric scale.
-  it.fails("captured-sound-1-1-synth re-encodes bit-exactly", async () => {
-    const original = readFixtureArrayBuffer("captured-sound-1-1-synth", ".wav");
-    const decoded = await decodeAudioFile(original);
-    const reencoded = await blobBytes(encodeWav16BitPcm(decoded.samples, decoded.sampleRate));
     expect(new Uint8Array(reencoded)).toEqual(new Uint8Array(original));
   });
 });
