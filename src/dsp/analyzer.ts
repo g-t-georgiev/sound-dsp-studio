@@ -250,40 +250,42 @@ export function segmentAudioBuffer(
   return segments;
 }
 
-interface YinScratch {
-  re1024: Float32Array;
-  im1024: Float32Array;
-  cRe1024: Float32Array;
-  cIm1024: Float32Array;
-  diff1024: Float32Array;
-  cmndf1024: Float32Array;
-  re2048: Float32Array;
-  im2048: Float32Array;
-  cRe2048: Float32Array;
-  cIm2048: Float32Array;
-  diff2048: Float32Array;
-  cmndf2048: Float32Array;
+interface YinBuffers {
+  re: Float32Array;
+  im: Float32Array;
+  cRe: Float32Array;
+  cIm: Float32Array;
+  diff: Float32Array;
+  cmndf: Float32Array;
 }
 
+/** Reusable YIN work buffers keyed by FFT size, so long recordings avoid GC stalls. */
+type YinScratch = Map<number, YinBuffers>;
+
 function createYinScratch(): YinScratch {
-  return {
-    re1024: new Float32Array(1024),
-    im1024: new Float32Array(1024),
-    cRe1024: new Float32Array(1024),
-    cIm1024: new Float32Array(1024),
-    diff1024: new Float32Array(514),
-    cmndf1024: new Float32Array(514),
-    re2048: new Float32Array(2048),
-    im2048: new Float32Array(2048),
-    cRe2048: new Float32Array(2048),
-    cIm2048: new Float32Array(2048),
-    diff2048: new Float32Array(1026),
-    cmndf2048: new Float32Array(1026),
-  };
+  return new Map();
+}
+
+function getYinBuffers(fftN: number, scratch?: YinScratch): YinBuffers {
+  let bufs = scratch?.get(fftN);
+  if (!bufs) {
+    bufs = {
+      re: new Float32Array(fftN),
+      im: new Float32Array(fftN),
+      cRe: new Float32Array(fftN),
+      cIm: new Float32Array(fftN),
+      diff: new Float32Array((fftN >> 1) + 2),
+      cmndf: new Float32Array((fftN >> 1) + 2),
+    };
+    scratch?.set(fftN, bufs);
+  }
+  return bufs;
 }
 
 /**
  * Exact O(N log N) FFT-accelerated YIN Cumulative Mean Normalized Difference Function (CMNDF) pitch detector.
+ * Lags are limited to half the frame, so the lowest detectable pitch is about
+ * `2 * sampleRate / frame.length` regardless of `minHz`.
  */
 function detectYinPitch(
   frame: Float32Array,
@@ -298,112 +300,61 @@ function detectYinPitch(
   const maxTau = Math.min(halfLen - 2, Math.ceil(sampleRate / minHz));
   if (maxTau <= minTau + 2) return null;
 
-  let diff: Float32Array;
-  let cmndf: Float32Array;
+  let fftN = 1024;
+  while (fftN <= frameLen + maxTau) fftN <<= 1;
+  const { re, im, cRe, cIm, diff, cmndf } = getYinBuffers(fftN, scratch);
 
-  if (frameLen <= 1024 && maxTau < halfLen) {
-    const use1024 = scratch && frameLen + maxTau < 1024;
-    const fftN = frameLen + maxTau < 1024 ? 1024 : 2048;
-    const re =
-      fftN === 1024 && use1024
-        ? scratch.re1024
-        : fftN === 2048 && scratch
-          ? scratch.re2048
-          : new Float32Array(fftN);
-    const im =
-      fftN === 1024 && use1024
-        ? scratch.im1024
-        : fftN === 2048 && scratch
-          ? scratch.im2048
-          : new Float32Array(fftN);
-    const cRe =
-      fftN === 1024 && use1024
-        ? scratch.cRe1024
-        : fftN === 2048 && scratch
-          ? scratch.cRe2048
-          : new Float32Array(fftN);
-    const cIm =
-      fftN === 1024 && use1024
-        ? scratch.cIm1024
-        : fftN === 2048 && scratch
-          ? scratch.cIm2048
-          : new Float32Array(fftN);
-    diff =
-      fftN === 1024 && scratch
-        ? scratch.diff1024
-        : fftN === 2048 && scratch
-          ? scratch.diff2048
-          : new Float32Array(maxTau + 1);
-    cmndf =
-      fftN === 1024 && scratch
-        ? scratch.cmndf1024
-        : fftN === 2048 && scratch
-          ? scratch.cmndf2048
-          : new Float32Array(maxTau + 1);
+  re.fill(0);
+  im.fill(0);
+  for (let i = 0; i < halfLen; i++) {
+    const s = frame[i];
+    re[i] = s;
+    im[i] = s;
+  }
+  for (let i = halfLen; i < frameLen; i++) {
+    im[i] = frame[i];
+  }
 
-    re.fill(0);
-    im.fill(0);
-    for (let i = 0; i < halfLen; i++) {
-      const s = frame[i];
-      re[i] = s;
-      im[i] = s;
-    }
-    for (let i = halfLen; i < frameLen; i++) {
-      im[i] = frame[i];
-    }
+  fftInPlace(re, im);
 
-    fftInPlace(re, im);
+  const halfFft = fftN >> 1;
+  cRe[0] = re[0] * im[0];
+  cIm[0] = 0;
+  cRe[halfFft] = re[halfFft] * im[halfFft];
+  cIm[halfFft] = 0;
 
-    const halfFft = fftN >> 1;
-    cRe[0] = re[0] * im[0];
-    cIm[0] = 0;
-    cRe[halfFft] = re[halfFft] * im[halfFft];
-    cIm[halfFft] = 0;
+  for (let k = 1; k < halfFft; k++) {
+    const j = fftN - k;
+    const zr = re[k];
+    const zi = im[k];
+    const wr = re[j];
+    const wi = im[j];
+    const ar = 0.5 * (zr + wr);
+    const ai = 0.5 * (zi - wi);
+    const br = 0.5 * (zi + wi);
+    const bi = 0.5 * (wr - zr);
+    const cr = ar * br + ai * bi;
+    const ci = ar * bi - ai * br;
+    cRe[k] = cr;
+    cIm[k] = ci;
+    cRe[j] = cr;
+    cIm[j] = -ci;
+  }
 
-    for (let k = 1; k < halfFft; k++) {
-      const j = fftN - k;
-      const zr = re[k];
-      const zi = im[k];
-      const wr = re[j];
-      const wi = im[j];
-      const ar = 0.5 * (zr + wr);
-      const ai = 0.5 * (zi - wi);
-      const br = 0.5 * (zi + wi);
-      const bi = 0.5 * (wr - zr);
-      const cr = ar * br + ai * bi;
-      const ci = ar * bi - ai * br;
-      cRe[k] = cr;
-      cIm[k] = ci;
-      cRe[j] = cr;
-      cIm[j] = -ci;
-    }
+  ifftInPlace(cRe, cIm);
 
-    ifftInPlace(cRe, cIm);
-
-    let e0 = 0;
-    for (let i = 0; i < halfLen; i++) {
-      const s = frame[i];
-      e0 += s * s;
-    }
-    let eTau = e0;
-    for (let tau = 1; tau <= maxTau; tau++) {
-      const outS = frame[tau - 1];
-      const inS = frame[tau - 1 + halfLen];
-      eTau += inS * inS - outS * outS;
-      const d = e0 + eTau - 2 * cRe[tau];
-      diff[tau] = d > 0 ? d : 0;
-    }
-  } else {
-    diff = new Float32Array(maxTau + 1);
-    cmndf = new Float32Array(maxTau + 1);
-    for (let tau = 1; tau <= maxTau; tau++) {
-      let sum = 0;
-      for (let i = 0; i < halfLen; i++) {
-        const d = frame[i] - frame[i + tau];
-        sum += d * d;
-      }
-      diff[tau] = sum;
-    }
+  let e0 = 0;
+  for (let i = 0; i < halfLen; i++) {
+    const s = frame[i];
+    e0 += s * s;
+  }
+  let eTau = e0;
+  for (let tau = 1; tau <= maxTau; tau++) {
+    const outS = frame[tau - 1];
+    const inS = frame[tau - 1 + halfLen];
+    eTau += inS * inS - outS * outS;
+    const d = e0 + eTau - 2 * cRe[tau];
+    diff[tau] = d > 0 ? d : 0;
   }
 
   cmndf[0] = 1;
@@ -492,7 +443,10 @@ function extractPitchFrames(
   const durSec = samples.length / Math.max(1, sampleRate);
   const winSize = sampleRate >= 40000 ? 768 : 512; // 16 ms window for sharp sweeps
   const lowWinSize = sampleRate >= 40000 ? 2048 : 1024; // 42.7 ms window cleanly separates 67/101/135/202 Hz
-  const yinLongWin = sampleRate >= 40000 ? 1536 : 1024; // 32 ms YIN fallback reaches down to 48 Hz
+  // YIN only searches lags up to half its window, so the fallback window must span
+  // two periods of the 48 Hz floor (2048 samples at 48 kHz, ~43 ms).
+  let yinLongWin = 1024;
+  while (yinLongWin < (2 * sampleRate) / 48 + 4) yinLongWin <<= 1;
   const fastWinSize = Math.max(128, Math.round(sampleRate * 0.008)); // 8 ms RMS envelope window
   const fftSize = sampleRate >= 40000 ? 4096 : 2048;
   // Preserve 4.0ms crisp resolution up to 6s; adapt hop for long continuous gameplay buffers
@@ -509,8 +463,9 @@ function extractPitchFrames(
   const flatMaxBin = Math.min((fftSize >> 1) - 1, Math.ceil(8500 / freqPerBin));
 
   const frames: PitchFrame[] = [];
-  const padHalf = lowWinSize >> 1;
-  const padded = new Float32Array(samples.length + lowWinSize);
+  const padLen = Math.max(lowWinSize, yinLongWin);
+  const padHalf = padLen >> 1;
+  const padded = new Float32Array(samples.length + padLen);
   padded.set(samples, padHalf);
 
   // Preallocate reusable FFT + YIN scratch buffers to avoid GC stalls on long recordings
@@ -618,7 +573,7 @@ function extractPitchFrames(
     if (!yinCandidate || yinCandidate.clarity < 0.56 || yinCandidate.hz < 195) {
       const longStart = center + padHalf - (yinLongWin >> 1);
       const longSlice = padded.subarray(longStart, longStart + yinLongWin);
-      const longYin = detectYinPitch(longSlice, sampleRate, 52, 2200, yinScratch);
+      const longYin = detectYinPitch(longSlice, sampleRate, 48, 2200, yinScratch);
       if (longYin) {
         const subharmonicJump =
           yinCandidate && yinCandidate.clarity >= 0.44 && longYin.hz < yinCandidate.hz * 0.65;

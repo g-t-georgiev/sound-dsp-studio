@@ -50,29 +50,26 @@ function dominantF0s(
 }
 
 describe("pitch detection on synthetic tones", () => {
-  it.each([65, 110, 220, 440, 880, 1760, 3520])("finds a %i Hz sine within 5 cents", (hz) => {
-    const seg = analyze(sine(hz, SR, 0.4));
-    // Skip the padded edges where the analysis window straddles silence.
-    const f0 = dominantF0s(seg.pitchFrames, 0.05, 0.35);
-    expect(f0.length).toBeGreaterThan(20);
-    expect(Math.abs(cents(median(f0), hz))).toBeLessThan(5);
-  });
-
-  // KNOWN LIMITATION: extractPitchFrames documents a 48 Hz floor, but pure sines
-  // below ~62 Hz are misread (50 Hz -> 64.2 Hz, 55 Hz -> ~59-63 Hz, 60 Hz -> 62.7 Hz).
-  // Remove `.fails` once low-frequency detection is fixed.
-  for (const hz of [50, 55, 60]) {
-    it.fails(`finds a ${hz} Hz sine within 5 cents`, () => {
-      const f0 = dominantF0s(analyze(sine(hz, SR, 0.4)).pitchFrames, 0.05, 0.35);
+  it.each([50, 55, 60, 65, 110, 220, 440, 880, 1760, 3520])(
+    "finds a %i Hz sine within 5 cents",
+    (hz) => {
+      const seg = analyze(sine(hz, SR, 0.4));
+      // Skip the padded edges where the analysis window straddles silence.
+      const f0 = dominantF0s(seg.pitchFrames, 0.05, 0.35);
+      expect(f0.length).toBeGreaterThan(20);
       expect(Math.abs(cents(median(f0), hz))).toBeLessThan(5);
-    });
-  }
+    },
+  );
 
-  it("works at 44.1 kHz too", () => {
-    const seg = analyze(sine(523.25, 44100, 0.4), 44100);
-    expect(Math.abs(cents(median(dominantF0s(seg.pitchFrames, 0.05, 0.35)), 523.25))).toBeLessThan(
-      5,
-    );
+  it.each([
+    [44100, 523.25],
+    [44100, 50],
+    [96000, 440],
+    [96000, 50],
+    [22050, 50],
+  ])("works at a %i Hz sample rate (%f Hz tone)", (rate, hz) => {
+    const seg = analyze(sine(hz, rate, 0.4), rate);
+    expect(Math.abs(cents(median(dominantF0s(seg.pitchFrames, 0.05, 0.35)), hz))).toBeLessThan(5);
   });
 
   it("is insensitive to level", () => {
