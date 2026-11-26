@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -28,7 +28,6 @@ import {
   type CaptureInputSource,
   type CaptureState,
 } from "./capture/audioCaptureManager";
-import { FlutterCodeExplorer } from "./components/FlutterCodeExplorer";
 import { MiniHudBar } from "./components/MiniHudBar";
 import {
   computeTrackHzBounds,
@@ -48,6 +47,11 @@ import {
 } from "./dsp/analyzer";
 import { dspClient } from "./dsp/dspClient";
 import { decodeAudioFile, encodeOpusWebm, encodeWav16BitPcm, mixToMono } from "./dsp/wavCodec";
+
+// The Flutter/Rust code explorer is loaded on demand so the workbench does not pay for it.
+const FlutterCodeExplorer = lazy(() =>
+  import("./components/FlutterCodeExplorer").then((m) => ({ default: m.FlutterCodeExplorer })),
+);
 
 type WorkspaceTab = "flutter" | "workbench";
 type AuditionSource = "raw" | "synth";
@@ -1013,7 +1017,18 @@ export default function App() {
       </header>
 
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-6 py-6 flex flex-col gap-6">
-        {activeTab === "flutter" && <FlutterCodeExplorer />}
+        {activeTab === "flutter" && (
+          <Suspense
+            fallback={
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Loading project explorer…</span>
+              </div>
+            }
+          >
+            <FlutterCodeExplorer />
+          </Suspense>
+        )}
 
         {activeTab === "workbench" && (
           <>

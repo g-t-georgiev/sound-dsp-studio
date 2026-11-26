@@ -1,41 +1,71 @@
-import React, { useState } from "react";
-import { Check, Copy, Download, FileCode2, FolderTree } from "lucide-react";
-import { FLUTTER_PROJECT_FILES } from "../flutterProjectFiles";
-import { buildZipBlob } from "../utils/zipBuilder";
+import React, { useEffect, useState } from "react";
+import { Check, Copy, Download, FileCode2, FolderTree, Loader2 } from "lucide-react";
+import { FLUTTER_PROJECT_FILES, loadFlutterFileContent } from "../flutterProjectFiles";
+
+function triggerDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
 
 export const FlutterCodeExplorer: React.FC = () => {
   const [selectedPath, setSelectedPath] = useState<string>(FLUTTER_PROJECT_FILES[3].path);
   const [copied, setCopied] = useState(false);
+  const [zipping, setZipping] = useState(false);
+  const [loaded, setLoaded] = useState<{ path: string; content: string } | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const activeFile =
     FLUTTER_PROJECT_FILES.find((f) => f.path === selectedPath) ?? FLUTTER_PROJECT_FILES[0];
+  const activeContent = loaded?.path === activeFile.path ? loaded.content : null;
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoadError(null);
+    loadFlutterFileContent(activeFile).then(
+      (content) => {
+        if (!cancelled) setLoaded({ path: activeFile.path, content });
+      },
+      (err: unknown) => {
+        if (!cancelled) setLoadError(err instanceof Error ? err.message : String(err));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [activeFile]);
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(activeFile.content);
+    if (activeContent === null) return;
+    await navigator.clipboard.writeText(activeContent);
     setCopied(true);
     setTimeout(() => setCopied(false), 1600);
   };
 
-  const handleDownloadZip = () => {
-    const blob = buildZipBlob(
-      FLUTTER_PROJECT_FILES.map((f) => ({ path: f.path, content: f.content })),
-    );
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "sound_asset_flutter_studio.zip";
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleDownloadZip = async () => {
+    if (zipping) return;
+    setZipping(true);
+    try {
+      const [{ buildZipBlob }, contents] = await Promise.all([
+        import("../utils/zipBuilder"),
+        Promise.all(FLUTTER_PROJECT_FILES.map((f) => loadFlutterFileContent(f))),
+      ]);
+      const blob = buildZipBlob(
+        FLUTTER_PROJECT_FILES.map((f, i) => ({ path: f.path, content: contents[i] })),
+      );
+      triggerDownload(blob, "sound_asset_flutter_studio.zip");
+    } finally {
+      setZipping(false);
+    }
   };
 
   const handleDownloadSingle = () => {
-    const blob = new Blob([activeFile.content], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = activeFile.path.split("/").pop() ?? "source.txt";
-    a.click();
-    URL.revokeObjectURL(url);
+    if (activeContent === null) return;
+    const blob = new Blob([activeContent], { type: "text/plain;charset=utf-8" });
+    triggerDownload(blob, activeFile.path.split("/").pop() ?? "source.txt");
   };
 
   return (
@@ -59,9 +89,14 @@ export const FlutterCodeExplorer: React.FC = () => {
         <button
           type="button"
           onClick={handleDownloadZip}
+          disabled={zipping}
           className="px-4 py-2 text-xs font-semibold rounded-lg bg-cyan-500 text-slate-950 hover:bg-cyan-400 transition-colors whitespace-nowrap shrink-0 flex items-center gap-2 cursor-pointer"
         >
-          <Download className="w-4 h-4" />
+          {zipping ? (
+            <Loader2 className="w-4 h-4 animate-spin" />
+          ) : (
+            <Download className="w-4 h-4" />
+          )}
           <span>
             Download Flutter + Rust{" "}
             <span className="font-medium text-slate-950/65 text-[11px]">(ZIP)</span>
@@ -110,6 +145,7 @@ export const FlutterCodeExplorer: React.FC = () => {
               <button
                 type="button"
                 onClick={handleCopy}
+                disabled={activeContent === null}
                 className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800 transition-colors flex items-center gap-1.5 cursor-pointer"
               >
                 {copied ? (
@@ -122,6 +158,7 @@ export const FlutterCodeExplorer: React.FC = () => {
               <button
                 type="button"
                 onClick={handleDownloadSingle}
+                disabled={activeContent === null}
                 className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800 transition-colors flex items-center gap-1.5 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
@@ -131,7 +168,10 @@ export const FlutterCodeExplorer: React.FC = () => {
           </div>
 
           <pre className="p-4 text-xs font-mono text-slate-200 overflow-auto max-h-[620px] leading-relaxed">
-            <code>{activeFile.content}</code>
+            <code>
+              {activeContent ??
+                (loadError ? `Failed to load ${activeFile.path}: ${loadError}` : "Loading…")}
+            </code>
           </pre>
         </div>
       </div>

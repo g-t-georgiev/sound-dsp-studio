@@ -29,6 +29,22 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      rolldownOptions: {
+        output: {
+          // Keep rarely-changing vendor code in its own long-cacheable chunk.
+          codeSplitting: {
+            groups: [
+              { name: "react-vendor", test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
+              {
+                name: "ui-vendor",
+                test: /node_modules[\\/](lucide-react|motion|framer-motion)[\\/]/,
+              },
+            ],
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
         "@": path.resolve(rootDir, "."),
