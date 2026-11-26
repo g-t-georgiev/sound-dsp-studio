@@ -455,16 +455,20 @@ function extractPitchFrames(
   const hopSec = hopSize / Math.max(1, sampleRate);
   const win = hannWindow(winSize);
   const lowWin = hannWindow(lowWinSize);
+  // Chord window spans the whole FFT (85 ms at 48 kHz, no zero padding): its main lobe is
+  // ±2 bins, narrow enough to keep a triad's voices 50 Hz apart in separate peaks.
+  const chordWinSize = fftSize;
+  const chordWin = hannWindow(chordWinSize);
   const freqPerBin = sampleRate / fftSize;
-  const shortSkirtBins = Math.max(8, Math.round((fftSize / winSize) * 1.9));
-  const lowSkirtBins = Math.max(6, Math.round((fftSize / lowWinSize) * 1.9));
+  const skirtBins = Math.max(8, Math.round((fftSize / winSize) * 1.9));
+  const chordSkirtBins = 3;
 
   const minBin = Math.max(2, Math.floor(48 / freqPerBin));
   const maxBin = Math.min((fftSize >> 1) - 1, Math.ceil(6500 / freqPerBin));
   const flatMaxBin = Math.min((fftSize >> 1) - 1, Math.ceil(8500 / freqPerBin));
 
   const frames: PitchFrame[] = [];
-  const padLen = Math.max(lowWinSize, yinLongWin);
+  const padLen = Math.max(chordWinSize, yinLongWin);
   const padHalf = padLen >> 1;
   const padded = new Float32Array(samples.length + padLen);
   padded.set(samples, padHalf);
@@ -475,6 +479,9 @@ function extractPitchFrames(
   const imScratch = new Float32Array(fftSize);
   const mag = new Float32Array(fftSize >> 1);
   const lowMag = new Float32Array(fftSize >> 1);
+  const chordMag = new Float32Array(fftSize >> 1);
+  const halfMagA = new Float32Array(fftSize >> 1);
+  const halfMagB = new Float32Array(fftSize >> 1);
   const residual = new Float32Array(fftSize >> 1);
 
   let noiseFrameCount = 0;
@@ -520,6 +527,34 @@ function extractPitchFrames(
         lowMagComputed = true;
       }
       return lowMag;
+    };
+    const getChordMag = (): Float32Array => {
+      const chordStart = center + padHalf - (chordWinSize >> 1);
+      const chordSlice = padded.subarray(chordStart, chordStart + chordWinSize);
+      computeMagnitudeSpectrumInto(chordSlice, chordWin, fftSize, reScratch, imScratch, chordMag);
+      return chordMag;
+    };
+    // The chord window is long enough to smear a fast sweep into a fan of false voices,
+    // so only trust it when its two halves (42.7 ms each) show the same spectrum.
+    const chordWindowIsSteady = (): boolean => {
+      const quarter = chordWinSize >> 2;
+      for (const [offset, out] of [
+        [-quarter, halfMagA],
+        [quarter, halfMagB],
+      ] as const) {
+        const start = center + offset + padHalf - (lowWinSize >> 1);
+        const slice = padded.subarray(start, start + lowWinSize);
+        computeMagnitudeSpectrumInto(slice, lowWin, fftSize, reScratch, imScratch, out);
+      }
+      let dot = 0;
+      let normA = 0;
+      let normB = 0;
+      for (let b = minBin; b <= maxBin; b++) {
+        dot += halfMagA[b] * halfMagB[b];
+        normA += halfMagA[b] * halfMagA[b];
+        normB += halfMagB[b] * halfMagB[b];
+      }
+      return dot >= 0.95 * Math.sqrt(normA * normB);
     };
 
     const flatness = spectralFlatness(mag, minBin, flatMaxBin);
@@ -607,6 +642,9 @@ function extractPitchFrames(
     residual.set(mag);
     const f0s: Array<{ hz: number; strength: number }> = [];
 
+    // Widest suppression radius, in bins; narrowed when searching the 85 ms chord spectrum,
+    // whose main lobe is far narrower than the 16 ms one the radii below were sized for.
+    let lobeCapBins = Infinity;
     // Suppresses harmonics while preserving strong independent upper-octave voices (e.g. 539 Hz over 135 Hz bass)
     const suppressHarmonics = (f0Hz: number) => {
       const baseBin = f0Hz / freqPerBin;
@@ -638,7 +676,7 @@ function extractPitchFrames(
         const rawRadius =
           h <= 3 ? Math.max(5, Math.ceil(4.5 + h * 1.8)) : Math.max(3, Math.ceil(2.5 + h * 1.05));
         const cap = h <= 2 ? maxHarmRadiusH2 : maxHarmRadiusUpper;
-        const radius = Math.min(rawRadius, cap);
+        const radius = Math.min(rawRadius, cap, lobeCapBins);
 
         const localPeak = harmPeaks[h];
 
@@ -678,11 +716,49 @@ function extractPitchFrames(
       return peakNearHz(lowSpec, hz, freqPerBin, 2).mag < lowPeak * 0.08;
     };
 
+    // Close chord: strong peaks nearer than the 16 ms window resolves (a major triad's
+    // 220/275/330 Hz are 55 Hz apart). YIN beats between such voices and reports a period
+    // that is neither voice, so unless it found a genuine low root under all the peaks
+    // (a bass note's own harmonics are just as close), use the polyphony search.
+    const closeHz = (3 * sampleRate) / winSize;
+    let closeChord = false;
+    let lowestStrongHz = Infinity;
+    let lowPeakMag = 0;
+    if (maxMag > 0) {
+      const lowSpec = getLowMag();
+      for (let b = minBin; b < flatMaxBin; b++)
+        if (lowSpec[b] > lowPeakMag) lowPeakMag = lowSpec[b];
+      let prevHz = -Infinity;
+      for (let b = minBin + 3; b <= maxBin - 3; b++) {
+        const m = lowSpec[b];
+        if (m < lowPeakMag * 0.3) continue;
+        let isPeak = true;
+        for (let k = b - 3; k <= b + 3 && isPeak; k++) if (lowSpec[k] > m) isPeak = false;
+        if (!isPeak) continue;
+        const hz = parabolicBinInterpolate(lowSpec, b) * freqPerBin;
+        if (hz < lowestStrongHz) lowestStrongHz = hz;
+        if (hz - prevHz < closeHz) closeChord = true;
+        prevHz = hz;
+      }
+    }
+    // A genuine root is its own spectral peak, not the shoulder of a neighbouring voice.
+    const hasLowRootAt = (hz: number): boolean => {
+      if (hz > lowestStrongHz * 1.03) return false;
+      const spec = getLowMag();
+      const p = peakNearHz(spec, hz, freqPerBin, 2);
+      return (
+        p.mag >= lowPeakMag * 0.08 &&
+        p.mag >= spec[p.bin - 1] &&
+        p.mag >= spec[p.bin + 1] &&
+        Math.abs(p.hz - hz) / hz < 0.03
+      );
+    };
+
     let missingFundamental = false;
     if (yinCandidate && yinCandidate.clarity >= 0.62) {
       let refinedHz = yinCandidate.hz;
       let validPrimary = true;
-      if (isMissingFundamental(yinCandidate.hz)) {
+      if (isMissingFundamental(yinCandidate.hz) || (closeChord && !hasLowRootAt(yinCandidate.hz))) {
         validPrimary = false;
         missingFundamental = true;
       } else if (yinCandidate.hz < 180) {
@@ -719,21 +795,28 @@ function extractPitchFrames(
     }
 
     // Step 2: Polyphony search for concurrent voices (using suppressed residual spectrum)
-    let skirtBins = shortSkirtBins;
-    if (missingFundamental) {
-      // The 16 ms window cannot separate voices only one common-divisor apart (220 vs
-      // 330 Hz smear into one lobe that wobbles with their beating), so search the
-      // 42.7 ms spectrum instead and rescale the relative thresholds to it.
-      const lowSpec = getLowMag();
-      residual.set(lowSpec);
+    // Chord mode: partials closer than the 16 ms window resolves, either a chord's voices
+    // (220/275/330 Hz) or a low root's own harmonics (110/220/330 Hz), smear into lobes
+    // that wobble as they beat and leave stray shoulders (the old "379 Hz" voice). Search
+    // the 85 ms chord spectrum instead, rescale the relative thresholds to it, and redo
+    // any YIN root's harmonic suppression there.
+    const chordMode = (missingFundamental || closeChord) && chordWindowIsSteady();
+    let skirtRatio = 2.95;
+    if (chordMode) {
+      const chordSpec = getChordMag();
+      residual.set(chordSpec);
       maxMag = 0;
       totalEnergy = 0;
       for (let b = minBin; b < flatMaxBin; b++) {
-        const m = lowSpec[b];
+        const m = chordSpec[b];
         if (m > maxMag) maxMag = m;
         totalEnergy += m * m;
       }
-      skirtBins = lowSkirtBins;
+      // Neighbouring voices' lobes still overlap a little, so a peak only needs to
+      // double the valley beside it.
+      skirtRatio = 2;
+      lobeCapBins = 2;
+      for (const f of f0s) suppressHarmonics(f.hz);
     }
     const maxVoices = 3;
     // Each pass must consume the winning peak, otherwise the same bin wins forever:
@@ -776,16 +859,30 @@ function extractPitchFrames(
           weightSum += 0.55 / Math.sqrt(h);
         }
 
-        const wideSkirtFloor = Math.max(
-          residual[Math.max(minBin, b - skirtBins)],
-          residual[Math.min(maxBin, b + skirtBins)],
-        );
-        const narrowSkirtFloor = Math.max(
-          residual[Math.max(minBin, b - 6)],
-          residual[Math.min(maxBin, b + 6)],
-        );
+        let wideSkirtFloor: number;
+        let narrowSkirtFloor: number;
+        if (chordMode) {
+          // Neighbouring voices sit only ~4 bins away, so a fixed offset can land on the
+          // next peak. Measure the deepest valley on each side within the skirt instead.
+          let leftValley = base;
+          let rightValley = base;
+          for (let k = 1; k <= chordSkirtBins; k++) {
+            leftValley = Math.min(leftValley, residual[Math.max(minBin, b - k)]);
+            rightValley = Math.min(rightValley, residual[Math.min(maxBin, b + k)]);
+          }
+          wideSkirtFloor = narrowSkirtFloor = Math.max(leftValley, rightValley);
+        } else {
+          wideSkirtFloor = Math.max(
+            residual[Math.max(minBin, b - skirtBins)],
+            residual[Math.min(maxBin, b + skirtBins)],
+          );
+          narrowSkirtFloor = Math.max(
+            residual[Math.max(minBin, b - 6)],
+            residual[Math.min(maxBin, b + 6)],
+          );
+        }
         const skirtFloor = base >= maxMag * 0.8 ? wideSkirtFloor : narrowSkirtFloor;
-        if (f0s.length > 0 && base < skirtFloor * 2.95) {
+        if (f0s.length > 0 && base < skirtFloor * skirtRatio) {
           continue;
         }
 
@@ -822,7 +919,8 @@ function extractPitchFrames(
             rejectWeakSub = true;
           }
         }
-        const minSep = bestScore < maxMag * 0.86 ? 0.22 : 0.08;
+        // The 85 ms chord spectrum resolves voices a minor third apart, so allow closer ones.
+        const minSep = chordMode ? 0.12 : bestScore < maxMag * 0.86 ? 0.22 : 0.08;
         const duplicate = f0s.some(
           (existing) => Math.abs(existing.hz - hz) / Math.min(existing.hz, hz) < minSep,
         );
@@ -1631,6 +1729,8 @@ function buildSequenceTracks(
     lastHz: number;
     recentPeakFastRms: number;
     minFastRmsSincePeak: number;
+    recentPeakRms: number;
+    minRmsSincePeak: number;
   }
 
   const finishedContours: ActiveContour[] = [];
@@ -1657,14 +1757,16 @@ function buildSequenceTracks(
     const usedContours = new Set<number>();
     const unmatchedF0: number[] = [];
 
-    for (const candidate of fr.f0s) {
-      let bestC: ActiveContour | null = null;
-      let matchedHz = candidate.hz;
+    // Match voices to contours closest-pair first rather than in pitch order: with a
+    // triad (220/275/330 Hz) the middle voice is within the match radius of both of its
+    // neighbours, and taking voices in order let it steal the top voice's contour, which
+    // broke every voice into short fragments.
+    const pairs: Array<{ candidate: number; c: ActiveContour; diff: number; hz: number }> = [];
+    fr.f0s.forEach((candidate, candidateIdx) => {
       const soloFrame = fr.f0s.length === 1 && activeContours.length === 1;
-      let bestRatioDiff = soloFrame ? 0.42 : 0.26;
+      const maxRatioDiff = soloFrame ? 0.42 : 0.26;
 
       for (const c of activeContours) {
-        if (usedContours.has(c.id)) continue;
         let predictedHz = c.lastHz;
         if (c.points.length >= 2) {
           const prev = c.points[c.points.length - 2];
@@ -1676,10 +1778,8 @@ function buildSequenceTracks(
         const rawDiff = Math.abs(candidate.hz - c.lastHz) / Math.max(1, c.lastHz);
         const predDiff = Math.abs(candidate.hz - predictedHz) / Math.max(1, predictedHz);
         const ratioDiff = Math.min(rawDiff, predDiff);
-        if (ratioDiff < bestRatioDiff) {
-          bestRatioDiff = ratioDiff;
-          bestC = c;
-          matchedHz = candidate.hz;
+        if (ratioDiff < maxRatioDiff) {
+          pairs.push({ candidate: candidateIdx, c, diff: ratioDiff, hz: candidate.hz });
         } else if (soloFrame && candidate.hz > c.lastHz * 1.68 && candidate.hz < c.lastHz * 2.35) {
           // Single-frame H2 octave jump during a continuous sweep without amplitude dip snaps back to f0
           const halfCand = candidate.hz * 0.5;
@@ -1687,26 +1787,47 @@ function buildSequenceTracks(
             Math.abs(halfCand - c.lastHz) / Math.max(1, c.lastHz),
             Math.abs(halfCand - predictedHz) / Math.max(1, predictedHz),
           );
-          if (halfDiff < 0.22 && halfDiff < bestRatioDiff) {
-            bestRatioDiff = halfDiff;
-            bestC = c;
-            matchedHz = halfCand;
+          if (halfDiff < 0.22) {
+            pairs.push({ candidate: candidateIdx, c, diff: halfDiff, hz: halfCand });
           }
         }
       }
+    });
+    pairs.sort((a, b) => a.diff - b.diff);
+    const matchFor = new Map<number, { c: ActiveContour; hz: number }>();
+    const claimed = new Set<number>();
+    for (const pair of pairs) {
+      if (matchFor.has(pair.candidate) || claimed.has(pair.c.id)) continue;
+      matchFor.set(pair.candidate, { c: pair.c, hz: pair.hz });
+      claimed.add(pair.c.id);
+    }
 
+    fr.f0s.forEach((candidate, candidateIdx) => {
+      const match = matchFor.get(candidateIdx);
+      const bestC = match?.c ?? null;
+      const matchedHz = match?.hz ?? candidate.hz;
       if (bestC) {
         if (fr.fastRms >= bestC.recentPeakFastRms) {
           bestC.recentPeakFastRms = fr.fastRms;
           bestC.minFastRmsSincePeak = fr.fastRms;
+          bestC.recentPeakRms = fr.rms;
+          bestC.minRmsSincePeak = fr.rms;
         } else {
           bestC.minFastRmsSincePeak = Math.min(bestC.minFastRmsSincePeak, fr.fastRms);
+          bestC.minRmsSincePeak = Math.min(bestC.minRmsSincePeak, fr.rms);
         }
         // Use 8ms fastRms so 10ms inter-note gaps (e.g. extra-life, intro staccato) split cleanly
         const sharpReattack =
           bestC.points.length >= 3 &&
           bestC.minFastRmsSincePeak < bestC.recentPeakFastRms * 0.5 &&
-          fr.fastRms > bestC.minFastRmsSincePeak * 1.65;
+          fr.fastRms > bestC.minFastRmsSincePeak * 1.65 &&
+          // Voices a few tens of Hz apart beat, so the 8 ms envelope of a sustained chord
+          // dips to ~0.3 of its peak and recovers every beat period (18-20 ms for a triad
+          // around 200-300 Hz). A real gap between chord notes empties the 8 ms window
+          // or halves the 16 ms one; a beat does neither.
+          (fr.f0s.length < 2 ||
+            bestC.minFastRmsSincePeak < bestC.recentPeakFastRms * 0.15 ||
+            bestC.minRmsSincePeak < bestC.recentPeakRms * 0.5);
 
         if (sharpReattack) {
           finishedContours.push(bestC);
@@ -1718,6 +1839,8 @@ function buildSequenceTracks(
             lastHz: matchedHz,
             recentPeakFastRms: fr.fastRms,
             minFastRmsSincePeak: fr.fastRms,
+            recentPeakRms: fr.rms,
+            minRmsSincePeak: fr.rms,
           };
           activeContours.push(fresh);
           usedContours.add(fresh.id);
@@ -1735,7 +1858,7 @@ function buildSequenceTracks(
       } else {
         unmatchedF0.push(candidate.hz);
       }
-    }
+    });
 
     for (const hz of unmatchedF0) {
       activeContours.push({
@@ -1745,6 +1868,8 @@ function buildSequenceTracks(
         lastHz: hz,
         recentPeakFastRms: fr.fastRms,
         minFastRmsSincePeak: fr.fastRms,
+        recentPeakRms: fr.rms,
+        minRmsSincePeak: fr.rms,
       });
     }
 
@@ -1943,7 +2068,16 @@ function buildSequenceTracks(
       const curSlope = cur.points[cur.points.length - 1].hz - curStartHz;
       const prevTailRms = prev.points[prev.points.length - 1].fastRms;
       const curHeadRms = cur.points[0].fastRms;
-      const noAmpDip = curHeadRms >= prevTailRms * 0.68;
+      // A gap between two notes can leave the dip itself as prev's tail, which the old
+      // tail-vs-head test then read as "no dip"; also compare the boundary with prev's body.
+      const prevBodyRms = prev.points.map((p) => p.fastRms).sort((a, b) => a - b)[
+        prev.points.length >> 1
+      ];
+      const boundaryMinRms = Math.min(
+        ...prev.points.slice(-3).map((p) => p.fastRms),
+        ...cur.points.slice(0, 3).map((p) => p.fastRms),
+      );
+      const noAmpDip = curHeadRms >= prevTailRms * 0.68 && boundaryMinRms >= prevBodyRms * 0.3;
       const smallBoundaryOverlap = cur.start >= prev.end - 0.012;
       const steppedOnsetContinuation =
         prevDur <= 0.036 &&
