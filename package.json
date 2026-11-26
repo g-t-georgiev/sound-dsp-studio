@@ -14,7 +14,9 @@
     "fmt": "vp fmt",
     "fmt:check": "vp fmt --check",
     "fmt:fix": "vp fmt --write",
-    "check": "vp check"
+    "check": "vp check",
+    "test": "vp test run",
+    "test:watch": "vp test"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",
