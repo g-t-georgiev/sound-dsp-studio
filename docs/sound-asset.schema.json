@@ -1,0 +1,186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pacman-arcade-lab.local/schemas/sound-asset.v1.schema.json",
+  "title": "SoundAsset",
+  "description": "Portable sound asset contract consumed by SoundEngine.playAudioData() in src/audio/SoundEngine.ts.",
+  "oneOf": [{ "$ref": "#/$defs/SoundSequenceAsset" }, { "$ref": "#/$defs/SoundLoopAsset" }],
+  "$defs": {
+    "WaveRef": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Built-in wavetable name ('soft', 'buzz', 'rasp', 'pulse') or a key in customWaves."
+    },
+    "WaveTable": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 15
+      },
+      "description": "4-bit wavetable (32 steps recommended, values 0-15)."
+    },
+    "SoundTimingBasis": {
+      "type": "object",
+      "required": ["fpsBasis"],
+      "additionalProperties": false,
+      "properties": {
+        "fpsBasis": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Reference frame rate, e.g. 60.60606 (ARCADE_REFRESH_HZ) or 60 (SIM_FPS)."
+        },
+        "durationFrames": {
+          "type": "number",
+          "minimum": 0
+        },
+        "lockToFps": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "SweepPoint": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "prefixItems": [
+        { "type": "number", "minimum": 0 },
+        { "type": "number", "exclusiveMinimum": 0 }
+      ],
+      "description": "[offsetFromEventStartSec, frequencyHz]"
+    },
+    "SoundSequenceEvent": {
+      "type": "object",
+      "required": ["sweep"],
+      "additionalProperties": false,
+      "properties": {
+        "delaySec": { "type": "number", "minimum": 0 },
+        "delayFrames": { "type": "number", "minimum": 0 },
+        "sweep": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/SweepPoint" }
+        },
+        "level": { "type": "number", "minimum": 0, "maximum": 1 },
+        "wave": { "$ref": "#/$defs/WaveRef" },
+        "releaseSec": { "type": "number", "minimum": 0 }
+      }
+    },
+    "SoundSequenceTrack": {
+      "type": "object",
+      "required": ["id", "wave", "level", "events"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "wave": { "$ref": "#/$defs/WaveRef" },
+        "level": { "type": "number", "minimum": 0, "maximum": 1 },
+        "events": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/SoundSequenceEvent" }
+        }
+      }
+    },
+    "SoundAssetBaseProperties": {
+      "version": { "const": 1 },
+      "id": { "type": "string", "minLength": 1 },
+      "name": { "type": "string", "minLength": 1 },
+      "customWaves": {
+        "type": "object",
+        "additionalProperties": { "$ref": "#/$defs/WaveTable" }
+      },
+      "timing": { "$ref": "#/$defs/SoundTimingBasis" }
+    },
+    "SoundSequenceAsset": {
+      "type": "object",
+      "required": ["version", "id", "name", "kind", "durationSec", "tracks"],
+      "additionalProperties": false,
+      "properties": {
+        "version": { "const": 1 },
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "kind": { "const": "sequence" },
+        "durationSec": { "type": "number", "exclusiveMinimum": 0 },
+        "scalable": { "type": "boolean" },
+        "customWaves": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/WaveTable" }
+        },
+        "timing": { "$ref": "#/$defs/SoundTimingBasis" },
+        "tracks": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/SoundSequenceTrack" }
+        }
+      }
+    },
+    "SoundLfoConfig": {
+      "type": "object",
+      "required": ["shape", "loHz", "hiHz"],
+      "additionalProperties": false,
+      "properties": {
+        "shape": {
+          "enum": ["triangle", "sawtooth_up", "sawtooth_down", "sine", "square"]
+        },
+        "loHz": { "type": "number", "exclusiveMinimum": 0 },
+        "hiHz": { "type": "number", "exclusiveMinimum": 0 },
+        "rateHz": { "type": "number", "exclusiveMinimum": 0 },
+        "periodSec": { "type": "number", "exclusiveMinimum": 0 },
+        "framesPerCycle": { "type": "number", "exclusiveMinimum": 0 }
+      },
+      "anyOf": [
+        { "required": ["rateHz"] },
+        { "required": ["periodSec"] },
+        { "required": ["framesPerCycle"] }
+      ]
+    },
+    "SoundPatternLoopConfig": {
+      "type": "object",
+      "required": ["tracks"],
+      "additionalProperties": false,
+      "properties": {
+        "periodSec": { "type": "number", "exclusiveMinimum": 0 },
+        "framesPerCycle": { "type": "number", "exclusiveMinimum": 0 },
+        "tracks": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/SoundSequenceTrack" }
+        }
+      },
+      "anyOf": [{ "required": ["periodSec"] }, { "required": ["framesPerCycle"] }]
+    },
+    "SoundLoopAsset": {
+      "type": "object",
+      "required": ["version", "id", "name", "kind", "wave", "level", "loopMode"],
+      "additionalProperties": false,
+      "properties": {
+        "version": { "const": 1 },
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "kind": { "const": "loop" },
+        "wave": { "$ref": "#/$defs/WaveRef" },
+        "level": { "type": "number", "minimum": 0, "maximum": 1 },
+        "loopMode": { "enum": ["lfo", "pattern"] },
+        "customWaves": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/WaveTable" }
+        },
+        "timing": { "$ref": "#/$defs/SoundTimingBasis" },
+        "lfo": { "$ref": "#/$defs/SoundLfoConfig" },
+        "pattern": { "$ref": "#/$defs/SoundPatternLoopConfig" }
+      },
+      "oneOf": [
+        {
+          "properties": { "loopMode": { "const": "lfo" } },
+          "required": ["lfo"]
+        },
+        {
+          "properties": { "loopMode": { "const": "pattern" } },
+          "required": ["pattern"]
+        }
+      ]
+    }
+  }
+}
