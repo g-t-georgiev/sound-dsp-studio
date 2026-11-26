@@ -641,6 +641,18 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
                     tooltip: 'Pop Equalizer & Wavetable Rack window in/out',
                     onPressed: _toggleEqDock,
                   ),
+                  const SizedBox(width: 8),
+                  Tooltip(
+                    message: 'Close Sound Asset Studio',
+                    child: InkWell(
+                      onTap: () => windowManager.close(),
+                      child: const Icon(
+                        Icons.close,
+                        size: 15,
+                        color: StudioColors.textSecondary,
+                      ),
+                    ),
+                  ),
                 ],
               ),
               Expanded(
