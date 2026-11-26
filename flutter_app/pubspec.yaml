@@ -25,3 +25,9 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+
+dependency_overrides:
+  # Patched copy of desktop_multi_window 0.2.1: disables Impeller for pop-out
+  # windows (see windows/flutter_window.cc). Remove once upstream allows it.
+  desktop_multi_window:
+    path: third_party/desktop_multi_window
