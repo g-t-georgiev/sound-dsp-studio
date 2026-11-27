@@ -166,6 +166,21 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
     await windowManager.setSize(_desiredWindowSize());
   }
 
+  /// Title-bar button (minimize / close), styled like close.
+  Widget _windowButton({
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback onTap,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: onTap,
+        child: Icon(icon, size: 15, color: StudioColors.textSecondary),
+      ),
+    );
+  }
+
   Future<void> _ensurePlaylistWindow({bool show = true}) async {
     if (_playlistWinId == null) {
       final payload = await _buildWorkspacePayload();
@@ -674,16 +689,16 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
                     onPressed: _toggleEqDock,
                   ),
                   const SizedBox(width: 8),
-                  Tooltip(
-                    message: 'Close Sound Asset Studio',
-                    child: InkWell(
-                      onTap: () => windowManager.close(),
-                      child: const Icon(
-                        Icons.close,
-                        size: 15,
-                        color: StudioColors.textSecondary,
-                      ),
-                    ),
+                  _windowButton(
+                    tooltip: 'Minimize',
+                    icon: Icons.remove,
+                    onTap: () => windowManager.minimize(),
+                  ),
+                  const SizedBox(width: 6),
+                  _windowButton(
+                    tooltip: 'Close Sound Asset Studio',
+                    icon: Icons.close,
+                    onTap: () => windowManager.close(),
                   ),
                 ],
               ),
