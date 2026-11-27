@@ -64,6 +64,7 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
   bool _plVisible = false;
   bool _dspVisible = false;
   bool _eqPoppedOut = false;
+  bool _isFullScreen = false;
 
   @override
   void initState() {
@@ -163,7 +164,45 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
   }
 
   Future<void> _resizeForPanels() async {
+    // Full screen fills the monitor; the docked size is applied on leaving it.
+    if (_isFullScreen) return;
     await windowManager.setSize(_desiredWindowSize());
+  }
+
+  // Keep the button's icon in sync if full screen changes some other way.
+  @override
+  void onWindowEnterFullScreen() {
+    if (mounted && !_isFullScreen) setState(() => _isFullScreen = true);
+  }
+
+  @override
+  void onWindowLeaveFullScreen() {
+    if (mounted && _isFullScreen) setState(() => _isFullScreen = false);
+  }
+
+  Future<void> _toggleFullScreen() async {
+    final enter = !_isFullScreen;
+    setState(() => _isFullScreen = enter);
+    await windowManager.setFullScreen(enter);
+    if (!enter) {
+      // Restore the docked size and spot, in case panels were toggled meanwhile.
+      await _resizeForPanels();
+    }
+  }
+
+  /// Title-bar button (minimize / full screen / close), styled like close.
+  Widget _windowButton({
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback onTap,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: onTap,
+        child: Icon(icon, size: 15, color: StudioColors.textSecondary),
+      ),
+    );
   }
 
   Future<void> _ensurePlaylistWindow({bool show = true}) async {
@@ -674,16 +713,22 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
                     onPressed: _toggleEqDock,
                   ),
                   const SizedBox(width: 8),
-                  Tooltip(
-                    message: 'Close Sound Asset Studio',
-                    child: InkWell(
-                      onTap: () => windowManager.close(),
-                      child: const Icon(
-                        Icons.close,
-                        size: 15,
-                        color: StudioColors.textSecondary,
-                      ),
-                    ),
+                  _windowButton(
+                    tooltip: 'Minimize',
+                    icon: Icons.remove,
+                    onTap: () => windowManager.minimize(),
+                  ),
+                  const SizedBox(width: 6),
+                  _windowButton(
+                    tooltip: _isFullScreen ? 'Exit full screen' : 'Full screen',
+                    icon: _isFullScreen ? Icons.fullscreen_exit : Icons.fullscreen,
+                    onTap: _toggleFullScreen,
+                  ),
+                  const SizedBox(width: 6),
+                  _windowButton(
+                    tooltip: 'Close Sound Asset Studio',
+                    icon: Icons.close,
+                    onTap: () => windowManager.close(),
                   ),
                 ],
               ),
