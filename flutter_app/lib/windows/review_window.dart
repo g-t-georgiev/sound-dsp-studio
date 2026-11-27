@@ -62,6 +62,11 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
   String? _playingSegId;
   String _playStatus = 'stopped'; // stopped | playing | paused
   double _playElapsedSec = 0.0;
+  // Playhead position for the widgets that show it. The 30 ms playhead tick
+  // updates only this, not the whole panel: rebuilding the panel lays out the
+  // cue's full JSON preview, which for a long cue takes far longer than 30 ms.
+  final ValueNotifier<double> _playhead = ValueNotifier(0.0);
+  int _playheadTicks = 0;
   double _playDurationSec = 0.0;
   Timer? _playheadTimer;
   DateTime? _lastTickAt;
@@ -408,6 +413,7 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
         _playStatus = 'stopped';
         _playElapsedSec = 0.0;
         _playDurationSec = 0.0;
+        _playhead.value = 0.0;
       });
     }
     await _pushPlaybackSync();
@@ -448,6 +454,7 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
       _playingSegId = seg.id;
       _playStatus = 'playing';
       _playElapsedSec = 0.0;
+      _playhead.value = 0.0;
       _playDurationSec = durSec;
       _lastTickAt = DateTime.now();
     });
@@ -461,15 +468,17 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
       final nextElapsed = _playElapsedSec + dt;
       if (nextElapsed >= _playDurationSec) {
         if (_cueLoop) {
-          setState(() => _playElapsedSec = nextElapsed % _playDurationSec);
+          _playElapsedSec = nextElapsed % _playDurationSec;
         } else {
           _stopAudition();
           return;
         }
       } else {
-        setState(() => _playElapsedSec = nextElapsed);
+        _playElapsedSec = nextElapsed;
       }
-      _pushPlaybackSync();
+      _playhead.value = _playElapsedSec;
+      // The playlist only shows a progress bar; ~10 updates a second is plenty.
+      if (++_playheadTicks % 3 == 0) _pushPlaybackSync();
     });
   }
 
@@ -833,6 +842,7 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
 
   @override
   void dispose() {
+    _playhead.dispose();
     StudioBus.unregister(widget.windowId, _handleMethodCall);
     _playheadTimer?.cancel();
     _customFpsCtrl.dispose();
@@ -843,7 +853,7 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
   Widget build(BuildContext context) {
     final seg = _selectedSegment;
     final validation = seg != null
-        ? validateSoundAssetMap(seg.asset.toJson())
+        ? _AssetViewCache.of(seg.asset).validation
         : const SoundAssetValidationResult(true, []);
     final isSelectedPlaying =
         seg != null && _playingSegId == seg.id && _playStatus != 'stopped';
@@ -1155,26 +1165,32 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
                   ),
                   const SizedBox(width: 12),
                   Expanded(
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(3),
-                      child: LinearProgressIndicator(
-                        value: (_playElapsedSec /
-                                (_playDurationSec > 0.01 ? _playDurationSec : 0.01))
-                            .clamp(0.0, 1.0),
-                        minHeight: 5,
-                        backgroundColor: StudioColors.borderSubtle,
-                        valueColor:
-                            const AlwaysStoppedAnimation(StudioColors.cyan),
+                    child: ValueListenableBuilder<double>(
+                      valueListenable: _playhead,
+                      builder: (context, elapsed, _) => ClipRRect(
+                        borderRadius: BorderRadius.circular(3),
+                        child: LinearProgressIndicator(
+                          value: (elapsed /
+                                  (_playDurationSec > 0.01 ? _playDurationSec : 0.01))
+                              .clamp(0.0, 1.0),
+                          minHeight: 5,
+                          backgroundColor: StudioColors.borderSubtle,
+                          valueColor:
+                              const AlwaysStoppedAnimation(StudioColors.cyan),
+                        ),
                       ),
                     ),
                   ),
                   const SizedBox(width: 12),
-                  Text(
-                    '${_playElapsedSec.toStringAsFixed(2)}s / ${_playDurationSec.toStringAsFixed(2)}s',
-                    style: const TextStyle(
-                      fontSize: 11,
-                      fontFamily: 'monospace',
-                      color: StudioColors.textSecondary,
+                  ValueListenableBuilder<double>(
+                    valueListenable: _playhead,
+                    builder: (context, elapsed, _) => Text(
+                      '${elapsed.toStringAsFixed(2)}s / ${_playDurationSec.toStringAsFixed(2)}s',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontFamily: 'monospace',
+                        color: StudioColors.textSecondary,
+                      ),
                     ),
                   ),
                 ],
@@ -1250,7 +1266,7 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
           const SizedBox(height: 14),
           WaveformPitchCanvas(
             segment: seg,
-            playheadSec: isSelectedPlaying ? _playElapsedSec : null,
+            playhead: isSelectedPlaying ? _playhead : null,
             selectedTrackId: _selectedTrackId,
             isolatedTrackId: _isolatedTrackId,
             eqBandHz: _selectedTrackId != null && asset is SoundSequenceAsset
@@ -1543,7 +1559,7 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
             ),
             child: SingleChildScrollView(
               child: SelectableText(
-                seg.asset.toPrettyJson(),
+                _AssetViewCache.of(seg.asset).jsonPreview,
                 style: const TextStyle(
                   fontSize: 11.5,
                   fontFamily: 'monospace',
@@ -1637,5 +1653,31 @@ class _FpsPresetBtn extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+/// Per-asset results that the panel shows on every build. Computed once per
+/// asset object: for a long cue, serializing, validating and laying out the
+/// full JSON on every rebuild froze the UI.
+class _AssetViewCache {
+  static final Expando<_AssetViewCache> _cache = Expando('assetViewCache');
+  static const int _maxPreviewChars = 20000;
+
+  final SoundAssetValidationResult validation;
+  final String jsonPreview;
+
+  _AssetViewCache._(this.validation, this.jsonPreview);
+
+  static _AssetViewCache of(SoundAsset asset) {
+    final hit = _cache[asset];
+    if (hit != null) return hit;
+    final validation = validateSoundAssetMap(asset.toJson());
+    final json = asset.toPrettyJson();
+    final preview = json.length <= _maxPreviewChars
+        ? json
+        : '${json.substring(0, _maxPreviewChars)}\n\n'
+            '… ${json.length - _maxPreviewChars} more characters. '
+            'Export .sound.json to see the full asset.';
+    return _cache[asset] = _AssetViewCache._(validation, preview);
   }
 }

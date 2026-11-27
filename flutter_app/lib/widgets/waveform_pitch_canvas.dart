@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import '../dsp/dsp_analyzer.dart';
 import '../models/sound_asset.dart';
@@ -14,7 +15,9 @@ class CanvasTimeRange {
 
 class WaveformPitchCanvas extends StatefulWidget {
   final AnalyzedSegment segment;
-  final double? playheadSec;
+  /// Playhead position in seconds; null hides it. Listened to directly so
+  /// playhead movement repaints only the playhead layer.
+  final ValueListenable<double>? playhead;
   final String? selectedTrackId;
   final String? isolatedTrackId;
   final ({double loHz, double hiHz})? eqBandHz;
@@ -25,7 +28,7 @@ class WaveformPitchCanvas extends StatefulWidget {
   const WaveformPitchCanvas({
     super.key,
     required this.segment,
-    this.playheadSec,
+    this.playhead,
     this.selectedTrackId,
     this.isolatedTrackId,
     this.eqBandHz,
@@ -254,13 +257,14 @@ class _WaveformPitchCanvasState extends State<WaveformPitchCanvas> {
                             ),
                           ),
                         ),
-                        CustomPaint(
-                          size: size,
-                          painter: _PlayheadPainter(
-                            playheadSec: widget.playheadSec,
-                            durationSec: widget.segment.durationSec,
+                        if (widget.playhead != null)
+                          CustomPaint(
+                            size: size,
+                            painter: _PlayheadPainter(
+                              playhead: widget.playhead!,
+                              durationSec: widget.segment.durationSec,
+                            ),
                           ),
-                        ),
                       ],
                     ),
                   ),
@@ -613,16 +617,17 @@ class _WaveformPitchPainter extends CustomPainter {
 }
 
 class _PlayheadPainter extends CustomPainter {
-  final double? playheadSec;
+  final ValueListenable<double> playhead;
   final double durationSec;
 
-  _PlayheadPainter({required this.playheadSec, required this.durationSec});
+  _PlayheadPainter({required this.playhead, required this.durationSec})
+      : super(repaint: playhead);
 
   @override
   void paint(Canvas canvas, Size size) {
     final dur = math.max(0.02, durationSec);
-    final ph = playheadSec;
-    if (ph == null || ph < 0 || ph > dur) return;
+    final ph = playhead.value;
+    if (ph < 0 || ph > dur) return;
     final px = (ph / dur) * size.width;
     canvas.drawLine(
       Offset(px, 0),
@@ -635,7 +640,7 @@ class _PlayheadPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _PlayheadPainter old) =>
-      old.playheadSec != playheadSec || old.durationSec != durationSec;
+      old.playhead != playhead || old.durationSec != durationSec;
 }
 
 /// Fixed-resolution min/max summary of a sample buffer, computed once per
