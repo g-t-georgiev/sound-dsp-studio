@@ -558,7 +558,7 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
               top: 0,
               right: 0,
               height: _hudHeight,
-              child: _buildDeck(normLevel),
+              child: RepaintBoundary(child: _buildDeck(normLevel)),
             ),
             ..._buildPanels(),
           ],
@@ -574,7 +574,12 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
         rect: rect,
         child: Offstage(
           offstage: !visible,
-          child: TickerMode(enabled: visible, child: child),
+          // Own layer, so the HUD's 30 Hz meter/clock repaints don't
+          // repaint the (heavy) panels too.
+          child: TickerMode(
+            enabled: visible,
+            child: RepaintBoundary(child: child),
+          ),
         ),
       );
     }
