@@ -41,6 +41,10 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
 
   // Shared workspace state coordinated across Winamp sub-windows
   CapturedAudioBuffer? _lastRawBatch;
+  // Id prefix of the cues that came from [_lastRawBatch], so re-segmenting
+  // replaces only those cues and leaves earlier takes alone.
+  String? _lastBatchPrefix;
+  int _batchCounter = 0;
   String _gateMode = 'auto';
   int _minGapMs = 85;
   String _sourceLabel = 'Ready';
@@ -299,13 +303,14 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
       case StudioIpcMethods.resegmentBatch:
         _gateMode = map['gateMode'] as String? ?? 'auto';
         _minGapMs = (map['minGapMs'] as num?)?.toInt() ?? 85;
-        await _analyzeRawBatch(_lastRawBatch);
+        await _analyzeRawBatch(_lastRawBatch, resegment: true);
         break;
 
       case StudioIpcMethods.clearCues:
         _segments = [];
         _selectedSegId = null;
         _lastRawBatch = null;
+        _lastBatchPrefix = null;
         _sourceLabel = 'Ready';
         await _broadcastWorkspace();
         break;
@@ -390,13 +395,16 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
     return null;
   }
 
+  /// Segments [batch] into cues and adds them after the cues already loaded.
+  /// With [resegment], the cues from the previous analysis of the same batch
+  /// are replaced instead. A batch with no sound adds nothing and keeps the
+  /// existing cues.
   Future<void> _analyzeRawBatch(
     CapturedAudioBuffer? batch, {
     SegmentOrigin origin = SegmentOrigin.recording,
+    bool resegment = false,
   }) async {
     if (batch == null || batch.monoSamples.isEmpty) return;
-    _lastRawBatch = batch;
-    _sourceLabel = batch.sourceLabel;
 
     final threshDbfs =
         _gateMode == 'auto' ? -44.0 : (double.tryParse(_gateMode) ?? -44.0);
@@ -411,7 +419,9 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
       minSegmentMs: 45,
       adaptiveGate: _gateMode == 'auto',
     );
-    final stamp = DateTime.now().millisecondsSinceEpoch % 10000;
+    final stamp = '${DateTime.now().millisecondsSinceEpoch % 100000}'
+        '-${++_batchCounter}';
+    final prefix = 'captured-sound-$stamp-';
     final nextSegs = await Isolate.run(() {
       final slices = DspAnalyzer.segmentAudioBuffer(
         samples,
@@ -435,9 +445,26 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
       return segs;
     });
     if (!mounted) return;
+    if (nextSegs.isEmpty) {
+      // Nothing above the gate: keep what's loaded rather than wiping it.
+      if (!resegment) {
+        _sourceLabel = 'No sound detected · ${batch.sourceLabel}';
+        await _broadcastWorkspace();
+      }
+      return;
+    }
 
-    _segments = nextSegs;
-    _selectedSegId = nextSegs.isNotEmpty ? nextSegs.first.id : null;
+    final oldPrefix = resegment ? _lastBatchPrefix : null;
+    _lastRawBatch = batch;
+    _lastBatchPrefix = prefix;
+    _sourceLabel = batch.sourceLabel;
+    _segments = [
+      ..._segments.where(
+        (s) => oldPrefix == null || !s.id.startsWith(oldPrefix),
+      ),
+      ...nextSegs,
+    ];
+    _selectedSegId = nextSegs.first.id;
     await _ensurePlaylistWindow(show: true);
     await _ensureInspectorWindow(show: true);
     await _broadcastWorkspace();
