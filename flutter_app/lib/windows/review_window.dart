@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_soloud/flutter_soloud.dart';
+import 'package:path_provider/path_provider.dart';
 import '../dsp/dsp_analyzer.dart';
 import '../dsp/sound_engine_synth.dart';
 import '../models/sound_asset.dart';
@@ -261,19 +263,45 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
 
   // -------------------- Live Audition Engine --------------------
 
-  Float32List _renderSegmentAudio(AnalyzedSegment seg, AuditionSource mode) {
+  /// Renders a cue to PCM off the UI isolate. A long recording can become one
+  /// multi-minute cue, and rendering or WAV-encoding that on the UI isolate
+  /// freezes the whole app (much worse in debug builds).
+  Future<Float32List> _renderSegmentAudio(
+    AnalyzedSegment seg,
+    AuditionSource mode,
+  ) {
+    return _runOffUiIsolate(_prepareRender(seg, mode));
+  }
+
+  // Static so the closures sent to Isolate.run can't capture `this` (the
+  // State holds timers and other objects that can't cross isolates).
+  static Future<Float32List> _runOffUiIsolate(Float32List Function() render) =>
+      Isolate.run(render);
+
+  static Future<int> _renderWavFileOffUiIsolate(
+    Float32List Function() render,
+    int sampleRate,
+    String wavPath,
+  ) {
+    return Isolate.run(() {
+      final pcm = render();
+      if (pcm.isEmpty) return 0;
+      File(wavPath).writeAsBytesSync(
+        SoundEngineOfflineSynth.encodeWav16BitPcm(pcm, sampleRate),
+      );
+      return pcm.length;
+    });
+  }
+
+  /// Reads all widget state on the UI isolate and returns a closure that only
+  /// captures plain data, so it can be sent to [Isolate.run].
+  Float32List Function() _prepareRender(AnalyzedSegment seg, AuditionSource mode) {
     if (mode == AuditionSource.rawTrimmed) {
       if (_isolatedTrackId != null && seg.asset is SoundSequenceAsset) {
         final eq = _trackEqMap[_isolatedTrackId!] ?? const TrackEqState();
-        return SoundEngineOfflineSynth.applyBandpassEq(
-          seg.samples,
-          seg.sampleRate,
-          loHz: eq.loCutHz,
-          hiHz: eq.hiCutHz,
-          gainDb: eq.gainDb,
-        );
+        return _bandpassJob(seg.samples, seg.sampleRate, eq);
       }
-      return seg.samples;
+      return _rawJob(seg.samples);
     }
 
     SoundAsset targetAsset = seg.asset;
@@ -308,12 +336,53 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
       }
     }
 
-    return SoundEngineOfflineSynth.renderAsset(
+    return _synthJob(
       targetAsset,
-      sampleRate: seg.sampleRate,
-      targetFps: _timing.mode == TimingMode.fixed ? _timing.fpsBasis : null,
-      loopCycles: _cueLoop ? 3 : 2,
+      seg.sampleRate,
+      _timing.mode == TimingMode.fixed ? _timing.fpsBasis : null,
+      _cueLoop ? 3 : 2,
     );
+  }
+
+  static Float32List Function() _rawJob(Float32List samples) => () => samples;
+
+  static Float32List Function() _bandpassJob(
+    Float32List samples,
+    int sampleRate,
+    TrackEqState eq,
+  ) {
+    final lo = eq.loCutHz, hi = eq.hiCutHz, gain = eq.gainDb;
+    return () => SoundEngineOfflineSynth.applyBandpassEq(
+          samples,
+          sampleRate,
+          loHz: lo,
+          hiHz: hi,
+          gainDb: gain,
+        );
+  }
+
+  static Float32List Function() _synthJob(
+    SoundAsset asset,
+    int sampleRate,
+    double? targetFps,
+    int loopCycles,
+  ) =>
+      () => SoundEngineOfflineSynth.renderAsset(
+            asset,
+            sampleRate: sampleRate,
+            targetFps: targetFps,
+            loopCycles: loopCycles,
+          );
+
+  int _auditionCounter = 0;
+
+  /// A fresh temp path per play: SoLoud keys loaded files by path.
+  Future<String> _nextAuditionPath(String segId) async {
+    final dir = await getTemporaryDirectory();
+    final safeId = segId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]+'), '_');
+    _auditionCounter++;
+    return '${dir.path}${Platform.pathSeparator}'
+        'sa_audition_${safeId}_${pid}_$_auditionCounter.wav';
   }
 
   Future<void> _stopAudition() async {
@@ -350,20 +419,28 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
     if (!_soloudReady) {
       await _initSoLoud();
     }
-    final pcm = _renderSegmentAudio(seg, mode);
-    if (pcm.isEmpty) return;
-
-    final durSec = pcm.length / seg.sampleRate;
-    final wavBytes = SoundEngineOfflineSynth.encodeWav16BitPcm(pcm, seg.sampleRate);
+    final render = _prepareRender(seg, mode);
+    final sampleRate = seg.sampleRate;
+    final wavPath = await _nextAuditionPath(seg.id);
+    // Render + encode + write off the UI isolate. Returns the sample count.
+    final sampleCount =
+        await _renderWavFileOffUiIsolate(render, sampleRate, wavPath);
+    if (sampleCount == 0) return;
+    final durSec = sampleCount / sampleRate;
 
     if (_soloudReady) {
-      final src = await SoLoud.instance.loadMem(
-        'audition_${seg.id}.wav',
-        wavBytes,
-      );
+      // loadFile, not loadMem: flutter_soloud's loadMem hands SoLoud a buffer
+      // from package:ffi's calloc (CoTaskMemAlloc on Windows), which SoLoud
+      // then frees with delete[]. The debug CRT catches the allocator mismatch
+      // and aborts the app ("Debug Assertion Failed", Abort/Retry/Ignore).
+      final src = await SoLoud.instance.loadFile(wavPath);
+      // LoadMode.memory decodes the whole file up front, so it can go now.
+      unawaited(File(wavPath).delete().catchError((_) => File(wavPath)));
       final handle = await SoLoud.instance.play(src, looping: _cueLoop);
       _loadedSource = src;
       _playHandle = handle;
+    } else {
+      unawaited(File(wavPath).delete().catchError((_) => File(wavPath)));
     }
 
     if (!mounted) return;
@@ -725,7 +802,7 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
   }
 
   Future<void> _exportWav(AnalyzedSegment seg) async {
-    final pcm = _renderSegmentAudio(seg, _audition);
+    final pcm = await _renderSegmentAudio(seg, _audition);
     final wav = SoundEngineOfflineSynth.encodeWav16BitPcm(pcm, seg.sampleRate);
     final suffix = _audition == AuditionSource.rawTrimmed ? 'raw' : 'synth';
     final path = await FilePicker.platform.saveFile(
@@ -739,7 +816,7 @@ class _ReviewWindowAppState extends State<ReviewWindowApp> {
   }
 
   Future<void> _exportOgg(AnalyzedSegment seg) async {
-    final pcm = _renderSegmentAudio(seg, _audition);
+    final pcm = await _renderSegmentAudio(seg, _audition);
     final suffix = _audition == AuditionSource.rawTrimmed ? 'raw' : 'synth';
     final path = await FilePicker.platform.saveFile(
       dialogTitle: 'Export OGG Vorbis (via Rust libvorbis)',
