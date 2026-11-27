@@ -35,7 +35,17 @@ class StudioColors {
 }
 
 class StudioTheme {
-  static ThemeData darkTheme() {
+  /// Returns one shared instance. Building a fresh ThemeData on every
+  /// rebuild made MaterialApp's AnimatedTheme see a "new" theme each time
+  /// (its button styles hold closures, so the copies never compare equal)
+  /// and start a theme cross-fade, which lerps the whole theme and rebuilds
+  /// every widget that reads it on every frame. The HUD rebuilds ~30 times a
+  /// second for the level meter, so the UI thread was kept busy constantly.
+  static ThemeData darkTheme() => _dark;
+
+  static final ThemeData _dark = _buildDarkTheme();
+
+  static ThemeData _buildDarkTheme() {
     return ThemeData(
       brightness: Brightness.dark,
       useMaterial3: true,
@@ -159,7 +169,13 @@ class WinampDeckHeader extends StatelessWidget {
     );
 
     if (!draggable) return bar;
-    return DragToMoveArea(child: bar);
+    // Not window_manager's DragToMoveArea: its double-tap-to-maximize made
+    // every button in the bar wait out the double-tap timeout before firing.
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onPanStart: (_) => windowManager.startDragging(),
+      child: bar,
+    );
   }
 }
 

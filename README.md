@@ -28,4 +28,4 @@ Other scripts:
 - `src/capture/` handles microphone and file capture.
 - `docs/` holds the SoundAsset v1 contract: [`sound-asset-spec.md`](docs/sound-asset-spec.md) and the JSON Schema [`sound-asset.schema.json`](docs/sound-asset.schema.json).
 - `public/assets/aistudio/` has sample captures and exported `.sound.json` assets.
-- `flutter_app/` is an early, unbuilt Windows desktop port (Flutter + Rust/WASAPI). See its own [README](flutter_app/README.md).
+- `flutter_app/` is an early, unbuilt Windows desktop port (Flutter + Rust/WASAPI). See its own [README](flutter_app/README.md), and [`docs/FLUTTER_WORKFLOW.md`](docs/FLUTTER_WORKFLOW.md) for how to set up, run, test, build and find the executable.

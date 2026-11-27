@@ -41,6 +41,10 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
 
   // Shared workspace state coordinated across Winamp sub-windows
   CapturedAudioBuffer? _lastRawBatch;
+  // Id prefix of the cues that came from [_lastRawBatch], so re-segmenting
+  // replaces only those cues and leaves earlier takes alone.
+  String? _lastBatchPrefix;
+  int _batchCounter = 0;
   String _gateMode = 'auto';
   int _minGapMs = 85;
   String _sourceLabel = 'Ready';
@@ -160,6 +164,21 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
 
   Future<void> _resizeForPanels() async {
     await windowManager.setSize(_desiredWindowSize());
+  }
+
+  /// Title-bar button (minimize / close), styled like close.
+  Widget _windowButton({
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback onTap,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: onTap,
+        child: Icon(icon, size: 15, color: StudioColors.textSecondary),
+      ),
+    );
   }
 
   Future<void> _ensurePlaylistWindow({bool show = true}) async {
@@ -299,13 +318,14 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
       case StudioIpcMethods.resegmentBatch:
         _gateMode = map['gateMode'] as String? ?? 'auto';
         _minGapMs = (map['minGapMs'] as num?)?.toInt() ?? 85;
-        await _analyzeRawBatch(_lastRawBatch);
+        await _analyzeRawBatch(_lastRawBatch, resegment: true);
         break;
 
       case StudioIpcMethods.clearCues:
         _segments = [];
         _selectedSegId = null;
         _lastRawBatch = null;
+        _lastBatchPrefix = null;
         _sourceLabel = 'Ready';
         await _broadcastWorkspace();
         break;
@@ -390,13 +410,16 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
     return null;
   }
 
+  /// Segments [batch] into cues and adds them after the cues already loaded.
+  /// With [resegment], the cues from the previous analysis of the same batch
+  /// are replaced instead. A batch with no sound adds nothing and keeps the
+  /// existing cues.
   Future<void> _analyzeRawBatch(
     CapturedAudioBuffer? batch, {
     SegmentOrigin origin = SegmentOrigin.recording,
+    bool resegment = false,
   }) async {
     if (batch == null || batch.monoSamples.isEmpty) return;
-    _lastRawBatch = batch;
-    _sourceLabel = batch.sourceLabel;
 
     final threshDbfs =
         _gateMode == 'auto' ? -44.0 : (double.tryParse(_gateMode) ?? -44.0);
@@ -411,7 +434,9 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
       minSegmentMs: 45,
       adaptiveGate: _gateMode == 'auto',
     );
-    final stamp = DateTime.now().millisecondsSinceEpoch % 10000;
+    final stamp = '${DateTime.now().millisecondsSinceEpoch % 100000}'
+        '-${++_batchCounter}';
+    final prefix = 'captured-sound-$stamp-';
     final nextSegs = await Isolate.run(() {
       final slices = DspAnalyzer.segmentAudioBuffer(
         samples,
@@ -435,9 +460,26 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
       return segs;
     });
     if (!mounted) return;
+    if (nextSegs.isEmpty) {
+      // Nothing above the gate: keep what's loaded rather than wiping it.
+      if (!resegment) {
+        _sourceLabel = 'No sound detected · ${batch.sourceLabel}';
+        await _broadcastWorkspace();
+      }
+      return;
+    }
 
-    _segments = nextSegs;
-    _selectedSegId = nextSegs.isNotEmpty ? nextSegs.first.id : null;
+    final oldPrefix = resegment ? _lastBatchPrefix : null;
+    _lastRawBatch = batch;
+    _lastBatchPrefix = prefix;
+    _sourceLabel = batch.sourceLabel;
+    _segments = [
+      ..._segments.where(
+        (s) => oldPrefix == null || !s.id.startsWith(oldPrefix),
+      ),
+      ...nextSegs,
+    ];
+    _selectedSegId = nextSegs.first.id;
     await _ensurePlaylistWindow(show: true);
     await _ensureInspectorWindow(show: true);
     await _broadcastWorkspace();
@@ -558,7 +600,7 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
               top: 0,
               right: 0,
               height: _hudHeight,
-              child: _buildDeck(normLevel),
+              child: RepaintBoundary(child: _buildDeck(normLevel)),
             ),
             ..._buildPanels(),
           ],
@@ -574,7 +616,12 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
         rect: rect,
         child: Offstage(
           offstage: !visible,
-          child: TickerMode(enabled: visible, child: child),
+          // Own layer, so the HUD's 30 Hz meter/clock repaints don't
+          // repaint the (heavy) panels too.
+          child: TickerMode(
+            enabled: visible,
+            child: RepaintBoundary(child: child),
+          ),
         ),
       );
     }
@@ -642,16 +689,16 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
                     onPressed: _toggleEqDock,
                   ),
                   const SizedBox(width: 8),
-                  Tooltip(
-                    message: 'Close Sound Asset Studio',
-                    child: InkWell(
-                      onTap: () => windowManager.close(),
-                      child: const Icon(
-                        Icons.close,
-                        size: 15,
-                        color: StudioColors.textSecondary,
-                      ),
-                    ),
+                  _windowButton(
+                    tooltip: 'Minimize',
+                    icon: Icons.remove,
+                    onTap: () => windowManager.minimize(),
+                  ),
+                  const SizedBox(width: 6),
+                  _windowButton(
+                    tooltip: 'Close Sound Asset Studio',
+                    icon: Icons.close,
+                    onTap: () => windowManager.close(),
                   ),
                 ],
               ),
