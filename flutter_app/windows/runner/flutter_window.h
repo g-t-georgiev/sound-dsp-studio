@@ -3,8 +3,6 @@
 
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
-#include <flutter/method_channel.h>
-#include <flutter/encodable_value.h>
 
 #include <memory>
 
@@ -30,14 +28,6 @@ class FlutterWindow : public Win32Window {
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
-
-  // "studio/window": full screen that is just a monitor-sized frameless
-  // window, so it can still be minimized (window_manager's full screen can't).
-  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
-      window_channel_;
-  bool full_screen_ = false;
-  RECT restore_rect_{};
-  void SetFullScreen(bool full_screen);
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_
