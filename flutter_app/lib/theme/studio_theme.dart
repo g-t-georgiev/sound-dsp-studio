@@ -169,7 +169,13 @@ class WinampDeckHeader extends StatelessWidget {
     );
 
     if (!draggable) return bar;
-    return DragToMoveArea(child: bar);
+    // Not window_manager's DragToMoveArea: its double-tap-to-maximize made
+    // every button in the bar wait out the double-tap timeout before firing.
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onPanStart: (_) => windowManager.startDragging(),
+      child: bar,
+    );
   }
 }
 

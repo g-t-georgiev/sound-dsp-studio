@@ -169,23 +169,14 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
     await windowManager.setSize(_desiredWindowSize());
   }
 
-  // Keep the button's icon in sync if full screen changes some other way.
-  @override
-  void onWindowEnterFullScreen() {
-    if (mounted && !_isFullScreen) setState(() => _isFullScreen = true);
-  }
-
-  @override
-  void onWindowLeaveFullScreen() {
-    if (mounted && _isFullScreen) setState(() => _isFullScreen = false);
-  }
+  static const _windowChannel = MethodChannel('studio/window');
 
   Future<void> _toggleFullScreen() async {
     final enter = !_isFullScreen;
     setState(() => _isFullScreen = enter);
-    await windowManager.setFullScreen(enter);
+    await _windowChannel.invokeMethod<void>('setFullScreen', enter);
     if (!enter) {
-      // Restore the docked size and spot, in case panels were toggled meanwhile.
+      // Back at the docked spot; re-apply the size in case panels were toggled.
       await _resizeForPanels();
     }
   }
@@ -690,6 +681,7 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
             children: [
               WinampDeckHeader(
                 title: 'SoundAsset Studio · Capture Deck',
+                draggable: !_isFullScreen,
                 subtitle: widget.backend.backendName,
                 actions: [
                   WinampDockToggle(
