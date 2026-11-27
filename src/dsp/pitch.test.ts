@@ -116,15 +116,44 @@ describe("pitch detection on synthetic tones", () => {
     expect(validateSoundAsset(asset).valid).toBe(true);
   });
 
-  /** Sums sines with 10 ms fades so the attack/release transients stay small. */
-  function chord(hzs: number[], durationSec = 0.5, amp = 0.3): Float32Array {
-    const tones = hzs.map((hz) => sine(hz, SR, durationSec, amp));
-    const fade = SR * 0.01;
+  /**
+   * Sums tones with short fades so the attack/release transients stay small. Each tone is
+   * a sine, or a sum of harmonics when `partials` gives their relative levels.
+   */
+  function chord(
+    hzs: number[],
+    durationSec = 0.5,
+    amp = 0.3,
+    partials = [1],
+    fadeSec = 0.01,
+  ): Float32Array {
+    const tones = hzs.flatMap((hz) =>
+      partials.map((level, h) => sine(hz * (h + 1), SR, durationSec, amp * level)),
+    );
+    const fade = SR * fadeSec;
     return tones[0].map(
       (_, i) =>
         tones.reduce((sum, t) => sum + t[i], 0) *
         Math.min(1, i / fade, (tones[0].length - 1 - i) / fade),
     );
+  }
+
+  /** At least `minShare` of the frames in [fromSec, toSec) hold exactly `notes`, in order. */
+  function expectTriadFrames(
+    seg: ReturnType<typeof analyze>,
+    notes: number[],
+    fromSec: number,
+    toSec: number,
+    minShare: number,
+  ) {
+    const body = seg.pitchFrames.filter((f) => f.timeSec >= fromSec && f.timeSec < toSec);
+    expect(body.length).toBeGreaterThan(5);
+    const exact = body.filter(
+      (f) =>
+        f.f0s.length === notes.length &&
+        f.f0s.every((v, i) => Math.abs(cents(v.hz, notes[i])) < 12),
+    );
+    expect(exact.length / body.length).toBeGreaterThanOrEqual(minShare);
   }
 
   // Regression: two voices a fifth apart repeat at their common divisor (110 Hz), which
@@ -180,6 +209,82 @@ describe("pitch detection on synthetic tones", () => {
     expect(exact.length / body.length).toBeGreaterThan(0.9);
     const asset = seg.asset as SoundSequenceAsset;
     expect(asset.tracks.filter((t) => t.kind !== "noise")).toHaveLength(3);
+  });
+
+  // Regression: below G3 a triad's voices sit 20-35 Hz apart, closer than even the 85 ms
+  // chord window parts, so E2-F3 triads came out as one or two voices at made-up pitches
+  // (E2 major as 108 / 126 Hz). Their voices also beat slower than the 16 ms RMS window,
+  // which split every note at each beat.
+  it.each([
+    ["E2 major", [82.41, 103.83, 123.47], [1]],
+    ["A2 major", [110, 138.59, 164.81], [1]],
+    ["C3 major", [130.81, 164.81, 196], [1]],
+    ["E3 minor", [164.81, 196, 246.94], [1]],
+    ["E2 major (harmonic-rich)", [82.41, 103.83, 123.47], [1, 0.5, 0.33, 0.25]],
+    ["A2 major (harmonic-rich)", [110, 138.59, 164.81], [1, 0.5, 0.33, 0.25]],
+    // Its fifth's root (294 Hz) used to resolve to "196 Hz", the next voice down.
+    ["G3 major (harmonic-rich)", [196, 246.94, 293.66], [1, 0.5, 0.33, 0.25]],
+  ])("reads all three notes of a low %s triad as one note each", (_name, notes, partials) => {
+    const seg = analyze(chord(notes, 0.5, 0.2, partials));
+    expectTriadFrames(seg, notes, 0.03, 0.47, 0.9);
+    const tones = (seg.asset as SoundSequenceAsset).tracks.filter((t) => t.kind !== "noise");
+    expect(tones.map((t) => t.events.length)).toEqual([1, 1, 1]);
+  });
+
+  it.each([
+    [110, 25],
+    [150, 10],
+  ])("keeps a slow vibrato on a low %i Hz note (±%i Hz) as one voice", (mid, depth) => {
+    // A slow, shallow wobble on a low note fills the 171 ms low chord window with FM
+    // sidebands that look like close chord voices; it must stay one voice.
+    const out = new Float32Array(SR * 0.6);
+    let phase = 0;
+    for (let i = 0; i < out.length; i++) {
+      phase += (2 * Math.PI * (mid + depth * Math.sin((2 * Math.PI * 8 * i) / SR))) / SR;
+      out[i] = 0.4 * Math.sin(phase);
+    }
+    const voiced = analyze(out).pitchFrames.filter((f) => f.f0s.length > 0);
+    expect(voiced.length).toBeGreaterThan(120);
+    expect(voiced.filter((f) => f.f0s.length > 1).length).toBeLessThanOrEqual(2);
+  });
+
+  // Regression: a stab shorter than the 85 ms chord window straddled the gaps and the stabs
+  // either side, failed the steadiness check, and left YIN beating between the voices
+  // (A3 major stabs read as 172/275, 195, 211 Hz...). Chord windows now stay inside the note.
+  it.each([
+    ["A3 major", [220, 275, 330], 0.06],
+    ["A4 major", [440, 554.37, 659.26], 0.06],
+    ["C3 major", [130.81, 164.81, 196], 0.1],
+    ["G2 major", [98, 123.47, 146.83], 0.1],
+    ["E2 major", [82.41, 103.83, 123.47], 0.17],
+  ])("reads short, choppy %s stabs as one chord per stab", (_name, notes, stabSec) => {
+    const stab = chord(notes, stabSec, 0.3, [1], 0.005);
+    const gap = Math.round(SR * 0.04);
+    const out = new Float32Array(stab.length * 4 + gap * 3);
+    for (let k = 0; k < 4; k++) out.set(stab, k * (stab.length + gap));
+    const seg = analyze(out);
+    for (let k = 0; k < 4; k++) {
+      const start = (k * (stab.length + gap)) / SR;
+      expectTriadFrames(seg, notes, start + 0.012, start + stabSec - 0.012, 0.95);
+    }
+    const tones = (seg.asset as SoundSequenceAsset).tracks.filter((t) => t.kind !== "noise");
+    expect(tones.map((t) => t.events.length)).toEqual([4, 4, 4]);
+  });
+
+  it("follows alternating choppy chords without mixing their notes", () => {
+    const c4 = [261.63, 329.63, 392];
+    const f4 = [349.23, 440, 523.25];
+    const gap = Math.round(SR * 0.03);
+    const stabLen = Math.round(SR * 0.07);
+    const out = new Float32Array((stabLen + gap) * 4);
+    [c4, f4, c4, f4].forEach((notes, k) =>
+      out.set(chord(notes, 0.07, 0.3, [1], 0.005), k * (stabLen + gap)),
+    );
+    const seg = analyze(out);
+    [c4, f4, c4, f4].forEach((notes, k) => {
+      const start = (k * (stabLen + gap)) / SR;
+      expectTriadFrames(seg, notes, start + 0.012, start + 0.07 - 0.012, 0.95);
+    });
   });
 
   it("does not split a fast single-voice vibrato into chord voices", () => {

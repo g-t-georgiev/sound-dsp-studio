@@ -425,6 +425,31 @@ function peakNearHz(
   return { hz: interpBin * freqPerBin, mag: bestMag, bin: bestBin };
 }
 
+/** RMS of consecutive `blockSize`-sample blocks. */
+function blockRmsEnvelope(samples: Float32Array, blockSize: number): Float32Array {
+  const env = new Float32Array(Math.ceil(samples.length / blockSize));
+  for (let k = 0; k < env.length; k++) {
+    const begin = k * blockSize;
+    const end = Math.min(samples.length, begin + blockSize);
+    let sq = 0;
+    for (let i = begin; i < end; i++) sq += samples[i] * samples[i];
+    env[k] = Math.sqrt(sq / Math.max(1, end - begin));
+  }
+  return env;
+}
+
+/** Envelope block length (2 ms) used to find the gaps between notes. */
+function envelopeBlockSize(sampleRate: number): number {
+  return Math.max(32, Math.round(sampleRate * 0.002));
+}
+
+/**
+ * Notes are separated by 8 ms or more below a tenth of their level. Beating chord voices
+ * dip lower than that too, but only for a millisecond or two.
+ */
+const NOTE_GAP_SEC = 0.008;
+const NOTE_GAP_LEVEL = 0.1;
+
 /**
  * Multi-f0 YIN + zero-padded STFT pitch extractor:
  * uses crisp 16ms Hann windows zero-padded to 4096 bins at 4.0ms hops (plus 8ms fast RMS),
@@ -458,17 +483,33 @@ function extractPitchFrames(
   // Chord window spans the whole FFT (85 ms at 48 kHz, no zero padding): its main lobe is
   // ±2 bins, narrow enough to keep a triad's voices 50 Hz apart in separate peaks.
   const chordWinSize = fftSize;
-  const chordWin = hannWindow(chordWinSize);
+  // Below G3 a triad's voices sit only 20-35 Hz apart (E2 major is 82/104/123 Hz), which
+  // the 85 ms window still blurs into one lobe. Low chords get a window twice as long
+  // (171 ms at 48 kHz), again spanning its own FFT.
+  const lowChordFftSize = fftSize * 2;
+  const lowChordFreqPerBin = sampleRate / lowChordFftSize;
+  // Lowest strong partial that sends a frame to the low chord window.
+  const lowChordMaxHz = 260;
+  // Shortest chord window worth searching: a 32 ms window still parts voices a major
+  // third apart from A3 up, which a short stab cut off by gaps may leave.
+  const minChordWinSize = Math.round(lowWinSize * 0.75);
+  // The low chord window's halves are long enough to each hold a whole cycle of a fast
+  // vibrato and so look alike, and so can its quarters, depending on the vibrato's phase.
+  // Its 21 ms eighths cannot: some pair differs (cosine 0.04-0.05 for a 12 Hz, ±80 Hz
+  // wobble), while a beating low triad's eighths all stay at 0.56 or more.
+  const minLowChordPieceCos = 0.4;
+  // With the eighths guarding against vibrato, the halves only need to roughly agree: a low
+  // triad's beats are too slow to average out over 85 ms, so its halves differ by up to 0.9.
+  const minLowChordHalfCos = 0.88;
   const freqPerBin = sampleRate / fftSize;
   const skirtBins = Math.max(8, Math.round((fftSize / winSize) * 1.9));
-  const chordSkirtBins = 3;
 
   const minBin = Math.max(2, Math.floor(48 / freqPerBin));
   const maxBin = Math.min((fftSize >> 1) - 1, Math.ceil(6500 / freqPerBin));
   const flatMaxBin = Math.min((fftSize >> 1) - 1, Math.ceil(8500 / freqPerBin));
 
   const frames: PitchFrame[] = [];
-  const padLen = Math.max(chordWinSize, yinLongWin);
+  const padLen = Math.max(lowChordFftSize, yinLongWin);
   const padHalf = padLen >> 1;
   const padded = new Float32Array(samples.length + padLen);
   padded.set(samples, padHalf);
@@ -480,9 +521,28 @@ function extractPitchFrames(
   const mag = new Float32Array(fftSize >> 1);
   const lowMag = new Float32Array(fftSize >> 1);
   const chordMag = new Float32Array(fftSize >> 1);
+  const lowChordMag = new Float32Array(lowChordFftSize >> 1);
+  const lowChordRe = new Float32Array(lowChordFftSize);
+  const lowChordIm = new Float32Array(lowChordFftSize);
   const halfMagA = new Float32Array(fftSize >> 1);
   const halfMagB = new Float32Array(fftSize >> 1);
-  const residual = new Float32Array(fftSize >> 1);
+  // The eighths only need to show a sweep, so a half-size FFT (2x zero padding) will do.
+  const pieceFftSize = fftSize >> 1;
+  const pieceRe = new Float32Array(pieceFftSize);
+  const pieceIm = new Float32Array(pieceFftSize);
+  const pieceMags = Array.from({ length: 8 }, () => new Float32Array(pieceFftSize >> 1));
+  const pieceMinBin = Math.max(2, Math.floor((48 * pieceFftSize) / sampleRate));
+  const pieceMaxBin = Math.min(
+    (pieceFftSize >> 1) - 1,
+    Math.ceil((6500 * pieceFftSize) / sampleRate),
+  );
+  const residualBuf = new Float32Array(lowChordFftSize >> 1);
+  const hannCache = new Map<number, Float32Array>();
+  const cachedHann = (len: number): Float32Array => {
+    let w = hannCache.get(len);
+    if (!w) hannCache.set(len, (w = hannWindow(len)));
+    return w;
+  };
 
   let noiseFrameCount = 0;
   let activeFrameCount = 0;
@@ -494,6 +554,45 @@ function extractPitchFrames(
     if (a > peakSignalRms) peakSignalRms = a;
   }
   const minActiveRms = Math.max(0.0035, peakSignalRms * 0.025);
+
+  // 2 ms RMS envelope. Chord windows are kept inside the current note: a short, choppy
+  // stab's 85 ms window would otherwise straddle the gaps and the stabs either side, and
+  // its smeared spectrum failed the steadiness check, leaving YIN to beat between voices.
+  const envBlock = envelopeBlockSize(sampleRate);
+  const envRms = blockRmsEnvelope(samples, envBlock);
+  const noteGapBlocks = Math.round((NOTE_GAP_SEC * sampleRate) / envBlock);
+  /** Window of up to `targetLen` samples around `center` that stays inside its note. */
+  const noteWindowAround = (center: number, targetLen: number): { start: number; len: number } => {
+    const cb = Math.min(envRms.length - 1, Math.floor(center / envBlock));
+    let level = 0;
+    for (let k = Math.max(0, cb - 5); k <= Math.min(envRms.length - 1, cb + 5); k++) {
+      if (envRms[k] > level) level = envRms[k];
+    }
+    const quiet = level * NOTE_GAP_LEVEL;
+    const reach = Math.ceil(targetLen / envBlock);
+    let loBlock = cb;
+    let hiBlock = cb;
+    let run = 0;
+    for (let k = cb; k >= Math.max(0, cb - reach); k--) {
+      if (envRms[k] >= quiet) {
+        loBlock = k;
+        run = 0;
+      } else if (++run >= noteGapBlocks) break;
+    }
+    run = 0;
+    for (let k = cb; k <= Math.min(envRms.length - 1, cb + reach); k++) {
+      if (envRms[k] >= quiet) {
+        hiBlock = k;
+        run = 0;
+      } else if (++run >= noteGapBlocks) break;
+    }
+    const lo = loBlock * envBlock;
+    const hi = Math.min(samples.length, (hiBlock + 1) * envBlock);
+    // Even lengths keep the two halves of the steadiness check equal.
+    const len = Math.min(targetLen, hi - lo) & ~1;
+    const start = Math.max(lo, Math.min(hi - len, center - (len >> 1)));
+    return { start, len };
+  };
 
   for (let center = 0; center < samples.length; center += hopSize) {
     const winStart = center + padHalf - (winSize >> 1);
@@ -528,33 +627,80 @@ function extractPitchFrames(
       }
       return lowMag;
     };
-    const getChordMag = (): Float32Array => {
-      const chordStart = center + padHalf - (chordWinSize >> 1);
-      const chordSlice = padded.subarray(chordStart, chordStart + chordWinSize);
-      computeMagnitudeSpectrumInto(chordSlice, chordWin, fftSize, reScratch, imScratch, chordMag);
-      return chordMag;
-    };
-    // The chord window is long enough to smear a fast sweep into a fan of false voices,
-    // so only trust it when its two halves (42.7 ms each) show the same spectrum.
-    const chordWindowIsSteady = (): boolean => {
-      const quarter = chordWinSize >> 2;
-      for (const [offset, out] of [
-        [-quarter, halfMagA],
-        [quarter, halfMagB],
-      ] as const) {
-        const start = center + offset + padHalf - (lowWinSize >> 1);
-        const slice = padded.subarray(start, start + lowWinSize);
-        computeMagnitudeSpectrumInto(slice, lowWin, fftSize, reScratch, imScratch, out);
-      }
+    // Fills `out` with the spectrum of a Hann window of up to `targetLen` samples kept
+    // inside the current note, zero-padded to `n` samples, and returns the window, or null
+    // when it is too short or unsteady. A long window smears a fast sweep into a fan of
+    // false voices, so it is only trusted when its two halves show the same spectrum.
+    const cosineSimilarityOver = (
+      a: Float32Array,
+      b: Float32Array,
+      lo = minBin,
+      hi = maxBin,
+    ): number => {
       let dot = 0;
       let normA = 0;
       let normB = 0;
-      for (let b = minBin; b <= maxBin; b++) {
-        dot += halfMagA[b] * halfMagB[b];
-        normA += halfMagA[b] * halfMagA[b];
-        normB += halfMagB[b] * halfMagB[b];
+      for (let k = lo; k <= hi; k++) {
+        dot += a[k] * b[k];
+        normA += a[k] * a[k];
+        normB += b[k] * b[k];
       }
-      return dot >= 0.95 * Math.sqrt(normA * normB);
+      return normA > 0 && normB > 0 ? dot / Math.sqrt(normA * normB) : 1;
+    };
+    const steadyChordSpectrum = (
+      targetLen: number,
+      n: number,
+      re: Float32Array,
+      im: Float32Array,
+      out: Float32Array,
+      minHalfCos = 0.95,
+    ): { start: number; len: number } | null => {
+      const { start, len } = noteWindowAround(center, targetLen);
+      if (len < minChordWinSize) return null;
+      const half = len >> 1;
+      const halfWin = cachedHann(half);
+      for (const [offset, halfOut] of [
+        [0, halfMagA],
+        [half, halfMagB],
+      ] as const) {
+        const s = start + offset + padHalf;
+        computeMagnitudeSpectrumInto(
+          padded.subarray(s, s + half),
+          halfWin,
+          fftSize,
+          reScratch,
+          imScratch,
+          halfOut,
+        );
+      }
+      if (cosineSimilarityOver(halfMagA, halfMagB) < minHalfCos) return null;
+      const s = start + padHalf;
+      computeMagnitudeSpectrumInto(padded.subarray(s, s + len), cachedHann(len), n, re, im, out);
+      return { start, len };
+    };
+    /** Whether all eight pieces of a window show the same spectrum (see minLowChordPieceCos). */
+    const windowPiecesAgree = (start: number, len: number, minCos: number): boolean => {
+      const pieces = pieceMags.length;
+      const piece = Math.floor(len / pieces);
+      const pieceWin = cachedHann(piece);
+      for (let q = 0; q < pieces; q++) {
+        const s = start + q * piece + padHalf;
+        computeMagnitudeSpectrumInto(
+          padded.subarray(s, s + piece),
+          pieceWin,
+          pieceFftSize,
+          pieceRe,
+          pieceIm,
+          pieceMags[q],
+        );
+      }
+      for (let a = 0; a < pieces; a++) {
+        for (let b = a + 1; b < pieces; b++) {
+          const c = cosineSimilarityOver(pieceMags[a], pieceMags[b], pieceMinBin, pieceMaxBin);
+          if (c < minCos) return false;
+        }
+      }
+      return true;
     };
 
     const flatness = spectralFlatness(mag, minBin, flatMaxBin);
@@ -584,6 +730,9 @@ function extractPitchFrames(
       const bM = pMain.bin;
       if (bH <= 3 || bH >= spec.length - 4 || bM <= bH + 2) return candidateHz;
       if (spec[bH] < spec[bH - 1] || spec[bH] < spec[bH + 1]) return candidateHz;
+      // The ±4-bin search reaches ±47 Hz, so the peak found may be a neighbouring voice
+      // rather than the sub-octave: G3 major's 196 Hz turned its 294 Hz fifth into "196".
+      if (Math.abs(pHalf.hz - halfHz) > halfHz * 0.06) return candidateHz;
 
       let valleyMin = pHalf.mag;
       for (let b = bH + 1; b < bM; b++) {
@@ -639,7 +788,14 @@ function extractPitchFrames(
       continue;
     }
 
+    // The spectrum the polyphony search runs on, and its bin grid: the 16 ms one at first,
+    // swapped for a chord spectrum in chord mode below.
+    let residual = residualBuf.subarray(0, fftSize >> 1);
     residual.set(mag);
+    let sFreqPerBin = freqPerBin;
+    let sMinBin = minBin;
+    let sMaxBin = maxBin;
+    let sFlatMaxBin = flatMaxBin;
     const f0s: Array<{ hz: number; strength: number }> = [];
 
     // Widest suppression radius, in bins; narrowed when searching the 85 ms chord spectrum,
@@ -647,7 +803,7 @@ function extractPitchFrames(
     let lobeCapBins = Infinity;
     // Suppresses harmonics while preserving strong independent upper-octave voices (e.g. 539 Hz over 135 Hz bass)
     const suppressHarmonics = (f0Hz: number) => {
-      const baseBin = f0Hz / freqPerBin;
+      const baseBin = f0Hz / sFreqPerBin;
       const maxHarmRadiusH2 =
         f0Hz < 160
           ? Math.max(5, Math.floor(baseBin * 0.65))
@@ -724,28 +880,67 @@ function extractPitchFrames(
     let closeChord = false;
     let lowestStrongHz = Infinity;
     let lowPeakMag = 0;
-    if (maxMag > 0) {
-      const lowSpec = getLowMag();
-      for (let b = minBin; b < flatMaxBin; b++)
-        if (lowSpec[b] > lowPeakMag) lowPeakMag = lowSpec[b];
+    // Spectrum the close-chord scan and root check read: the 42.7 ms one, or the low chord
+    // spectrum when that resolves a low cluster.
+    let rootSpec = getLowMag();
+    let rootFreqPerBin = freqPerBin;
+    const scanCloseChord = (spec: Float32Array, fpb: number, nbhd: number) => {
+      const lo = Math.max(2, Math.floor(48 / fpb));
+      const hi = Math.min(spec.length - 1, Math.ceil(6500 / fpb));
+      const flatHi = Math.min(spec.length - 1, Math.ceil(8500 / fpb));
+      closeChord = false;
+      lowestStrongHz = Infinity;
+      lowPeakMag = 0;
+      for (let b = lo; b < flatHi; b++) if (spec[b] > lowPeakMag) lowPeakMag = spec[b];
       let prevHz = -Infinity;
-      for (let b = minBin + 3; b <= maxBin - 3; b++) {
-        const m = lowSpec[b];
+      for (let b = lo + nbhd; b <= hi - nbhd; b++) {
+        const m = spec[b];
         if (m < lowPeakMag * 0.3) continue;
         let isPeak = true;
-        for (let k = b - 3; k <= b + 3 && isPeak; k++) if (lowSpec[k] > m) isPeak = false;
+        for (let k = b - nbhd; k <= b + nbhd && isPeak; k++) if (spec[k] > m) isPeak = false;
         if (!isPeak) continue;
-        const hz = parabolicBinInterpolate(lowSpec, b) * freqPerBin;
+        const hz = parabolicBinInterpolate(spec, b) * fpb;
         if (hz < lowestStrongHz) lowestStrongHz = hz;
         if (hz - prevHz < closeHz) closeChord = true;
         prevHz = hz;
+      }
+    };
+    if (maxMag > 0) scanCloseChord(rootSpec, freqPerBin, 3);
+    // Low cluster: the 42.7 ms window cannot part a low triad's voices at all (one broad
+    // lobe, or YIN's beat period), so look again in the 171 ms low chord window and, when
+    // that shows close voices, search it for the chord.
+    // A clear YIN period that is a real spectral peak is a single (if wobbling) note: a
+    // low triad's beats leave YIN at 0.92 clarity at best, or on their common period, which
+    // has no energy of its own. A slow vibrato is too shallow for the eighths to catch.
+    const clearSingleNote =
+      !!yinCandidate && yinCandidate.clarity >= 0.96 && !isMissingFundamental(yinCandidate.hz);
+    let lowChordLen = 0;
+    if (maxMag > 0 && lowestStrongHz < lowChordMaxHz && !clearSingleNote) {
+      const lowWindow = steadyChordSpectrum(
+        lowChordFftSize,
+        lowChordFftSize,
+        lowChordRe,
+        lowChordIm,
+        lowChordMag,
+        minLowChordHalfCos,
+      );
+      if (lowWindow) {
+        const saved = { closeChord, lowestStrongHz, lowPeakMag };
+        scanCloseChord(lowChordMag, lowChordFreqPerBin, 2);
+        if (closeChord && windowPiecesAgree(lowWindow.start, lowWindow.len, minLowChordPieceCos)) {
+          lowChordLen = lowWindow.len;
+          rootSpec = lowChordMag;
+          rootFreqPerBin = lowChordFreqPerBin;
+        } else {
+          ({ closeChord, lowestStrongHz, lowPeakMag } = saved);
+        }
       }
     }
     // A genuine root is its own spectral peak, not the shoulder of a neighbouring voice.
     const hasLowRootAt = (hz: number): boolean => {
       if (hz > lowestStrongHz * 1.03) return false;
-      const spec = getLowMag();
-      const p = peakNearHz(spec, hz, freqPerBin, 2);
+      const spec = rootSpec;
+      const p = peakNearHz(spec, hz, rootFreqPerBin, 2);
       return (
         p.mag >= lowPeakMag * 0.08 &&
         p.mag >= spec[p.bin - 1] &&
@@ -800,14 +995,34 @@ function extractPitchFrames(
     // that wobble as they beat and leave stray shoulders (the old "379 Hz" voice). Search
     // the 85 ms chord spectrum instead, rescale the relative thresholds to it, and redo
     // any YIN root's harmonic suppression there.
-    const chordMode = (missingFundamental || closeChord) && chordWindowIsSteady();
+    // Low clusters use the 171 ms low chord spectrum found above; any window is kept inside
+    // the current note, so a short stab is searched over just its own samples.
+    let chordLen = 0;
+    let chordFftSize = fftSize;
+    let chordSpec = chordMag;
+    if (lowChordLen > 0) {
+      chordLen = lowChordLen;
+      chordFftSize = lowChordFftSize;
+      chordSpec = lowChordMag;
+    } else if (missingFundamental || closeChord) {
+      chordLen =
+        steadyChordSpectrum(chordWinSize, fftSize, reScratch, imScratch, chordMag)?.len ?? 0;
+    }
+    const chordMode = chordLen > 0;
     let skirtRatio = 2.95;
+    // A Hann window's main lobe spans ±2 bins of its own length; a shorter window
+    // zero-padded to the FFT spreads it over proportionally more bins.
+    let chordSkirtBins = 3;
     if (chordMode) {
-      const chordSpec = getChordMag();
+      sFreqPerBin = sampleRate / chordFftSize;
+      sMinBin = Math.max(2, Math.floor(48 / sFreqPerBin));
+      sMaxBin = Math.min((chordFftSize >> 1) - 1, Math.ceil(6500 / sFreqPerBin));
+      sFlatMaxBin = Math.min((chordFftSize >> 1) - 1, Math.ceil(8500 / sFreqPerBin));
+      residual = residualBuf.subarray(0, chordFftSize >> 1);
       residual.set(chordSpec);
       maxMag = 0;
       totalEnergy = 0;
-      for (let b = minBin; b < flatMaxBin; b++) {
+      for (let b = sMinBin; b < sFlatMaxBin; b++) {
         const m = chordSpec[b];
         if (m > maxMag) maxMag = m;
         totalEnergy += m * m;
@@ -815,7 +1030,9 @@ function extractPitchFrames(
       // Neighbouring voices' lobes still overlap a little, so a peak only needs to
       // double the valley beside it.
       skirtRatio = 2;
-      lobeCapBins = 2;
+      const padding = chordFftSize / chordLen;
+      lobeCapBins = Math.round(2 * padding);
+      chordSkirtBins = Math.round(3 * padding);
       for (const f of f0s) suppressHarmonics(f.hz);
     }
     const maxVoices = 3;
@@ -826,7 +1043,7 @@ function extractPitchFrames(
     while (f0s.length < maxVoices && passes++ < 12) {
       if (f0s.length > 0) {
         let remEnergy = 0;
-        for (let b = minBin; b < flatMaxBin; b++) {
+        for (let b = sMinBin; b < sFlatMaxBin; b++) {
           remEnergy += residual[b] * residual[b];
         }
         if (remEnergy < totalEnergy * 0.06) {
@@ -840,7 +1057,7 @@ function extractPitchFrames(
       let bestWideSkirtFloor = 0;
       let bestBin = -1;
 
-      for (let b = minBin; b <= maxBin; b++) {
+      for (let b = sMinBin; b <= sMaxBin; b++) {
         const base = residual[b];
         if (base < maxMag * (f0s.length === 0 ? 0.1 : 0.13)) continue;
         if (base < residual[b - 1] || base < residual[b + 1]) continue;
@@ -867,8 +1084,8 @@ function extractPitchFrames(
           let leftValley = base;
           let rightValley = base;
           for (let k = 1; k <= chordSkirtBins; k++) {
-            leftValley = Math.min(leftValley, residual[Math.max(minBin, b - k)]);
-            rightValley = Math.min(rightValley, residual[Math.min(maxBin, b + k)]);
+            leftValley = Math.min(leftValley, residual[Math.max(sMinBin, b - k)]);
+            rightValley = Math.min(rightValley, residual[Math.min(sMaxBin, b + k)]);
           }
           wideSkirtFloor = narrowSkirtFloor = Math.max(leftValley, rightValley);
         } else {
@@ -901,7 +1118,10 @@ function extractPitchFrames(
       const threshold = f0s.length === 0 ? maxMag * 0.11 : maxMag * 0.2;
       if (bestBin < 0 || bestScore < threshold) break;
 
-      const rawHz = parabolicBinInterpolate(residual, bestBin) * freqPerBin;
+      // In chord mode, interpolate on the untouched chord spectrum: an earlier voice's
+      // suppression may have zeroed the flank of this peak, which skews the parabola.
+      const rawHz =
+        parabolicBinInterpolate(chordMode ? chordSpec : residual, bestBin) * sFreqPerBin;
       let hz = resolveSubharmonicRoot(rawHz);
       if (
         hz < rawHz * 0.7 &&
@@ -947,7 +1167,12 @@ function extractPitchFrames(
       }
 
       suppressHarmonics(hz);
-      for (let k = Math.max(0, bestBin - 2); k <= Math.min(residual.length - 1, bestBin + 2); k++) {
+      const clearBins = chordMode ? Math.max(2, lobeCapBins) : 2;
+      for (
+        let k = Math.max(0, bestBin - clearBins);
+        k <= Math.min(residual.length - 1, bestBin + clearBins);
+        k++
+      ) {
         residual[k] = 0;
       }
     }
@@ -1731,7 +1956,26 @@ function buildSequenceTracks(
     minFastRmsSincePeak: number;
     recentPeakRms: number;
     minRmsSincePeak: number;
+    recentPeakTime: number;
   }
+
+  // Low chord voices beat slower than the 16 ms RMS window (C3 major's 131/165/196 Hz every
+  // ~30 ms, E2 major's every ~48 ms), so it halves on every beat. Their notes are split
+  // only at a real gap in the 2 ms envelope.
+  const envBlock = envelopeBlockSize(sampleRate);
+  const envRms = blockRmsEnvelope(samples, envBlock);
+  const noteGapBlocks = Math.round((NOTE_GAP_SEC * sampleRate) / envBlock);
+  const hasNoteGap = (fromSec: number, toSec: number, level: number): boolean => {
+    const quiet = level * NOTE_GAP_LEVEL;
+    let run = 0;
+    const last = Math.min(envRms.length - 1, Math.floor((toSec * sampleRate) / envBlock));
+    for (let k = Math.max(0, Math.floor((fromSec * sampleRate) / envBlock)); k <= last; k++) {
+      if (envRms[k] >= quiet) run = 0;
+      else if (++run >= noteGapBlocks) return true;
+    }
+    return false;
+  };
+  const slowBeatSec = 0.024;
 
   const finishedContours: ActiveContour[] = [];
   let activeContours: ActiveContour[] = [];
@@ -1812,9 +2056,14 @@ function buildSequenceTracks(
           bestC.minFastRmsSincePeak = fr.fastRms;
           bestC.recentPeakRms = fr.rms;
           bestC.minRmsSincePeak = fr.rms;
+          bestC.recentPeakTime = fr.timeSec;
         } else {
           bestC.minFastRmsSincePeak = Math.min(bestC.minFastRmsSincePeak, fr.fastRms);
           bestC.minRmsSincePeak = Math.min(bestC.minRmsSincePeak, fr.rms);
+        }
+        let closestVoicesHz = Infinity;
+        for (let v = 1; v < fr.f0s.length; v++) {
+          closestVoicesHz = Math.min(closestVoicesHz, Math.abs(fr.f0s[v].hz - fr.f0s[v - 1].hz));
         }
         // Use 8ms fastRms so 10ms inter-note gaps (e.g. extra-life, intro staccato) split cleanly
         const sharpReattack =
@@ -1826,8 +2075,10 @@ function buildSequenceTracks(
           // around 200-300 Hz). A real gap between chord notes empties the 8 ms window
           // or halves the 16 ms one; a beat does neither.
           (fr.f0s.length < 2 ||
-            bestC.minFastRmsSincePeak < bestC.recentPeakFastRms * 0.15 ||
-            bestC.minRmsSincePeak < bestC.recentPeakRms * 0.5);
+            (1 / closestVoicesHz > slowBeatSec
+              ? hasNoteGap(bestC.recentPeakTime, fr.timeSec, bestC.recentPeakFastRms)
+              : bestC.minFastRmsSincePeak < bestC.recentPeakFastRms * 0.15 ||
+                bestC.minRmsSincePeak < bestC.recentPeakRms * 0.5));
 
         if (sharpReattack) {
           finishedContours.push(bestC);
@@ -1841,6 +2092,7 @@ function buildSequenceTracks(
             minFastRmsSincePeak: fr.fastRms,
             recentPeakRms: fr.rms,
             minRmsSincePeak: fr.rms,
+            recentPeakTime: fr.timeSec,
           };
           activeContours.push(fresh);
           usedContours.add(fresh.id);
@@ -1870,6 +2122,7 @@ function buildSequenceTracks(
         minFastRmsSincePeak: fr.fastRms,
         recentPeakRms: fr.rms,
         minRmsSincePeak: fr.rms,
+        recentPeakTime: fr.timeSec,
       });
     }
 

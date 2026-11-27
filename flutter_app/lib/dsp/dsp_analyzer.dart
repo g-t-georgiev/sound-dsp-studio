@@ -252,6 +252,29 @@ class DspAnalyzer {
 
   static double _round4(double v) => (v * 10000.0).roundToDouble() / 10000.0;
 
+  /// RMS of consecutive [blockSize]-sample blocks.
+  static Float64List _blockRmsEnvelope(Float32List samples, int blockSize) {
+    final env = Float64List((samples.length + blockSize - 1) ~/ blockSize);
+    for (var k = 0; k < env.length; k++) {
+      final begin = k * blockSize;
+      final end = math.min(samples.length, begin + blockSize);
+      var sq = 0.0;
+      for (var i = begin; i < end; i++) {
+        sq += samples[i] * samples[i];
+      }
+      env[k] = math.sqrt(sq / math.max(1, end - begin));
+    }
+    return env;
+  }
+
+  /// Envelope block length (2 ms) used to find the gaps between notes.
+  static int _envelopeBlockSize(int sampleRate) => math.max(32, (sampleRate * 0.002).round());
+
+  /// Notes are separated by 8 ms or more below a tenth of their level. Beating chord voices
+  /// dip lower than that too, but only for a millisecond or two.
+  static const double _noteGapSec = 0.008;
+  static const double _noteGapLevel = 0.1;
+
   static Float32List _hannWindow(int n) {
     final w = Float32List(n);
     for (var i = 0; i < n; i++) {
@@ -952,14 +975,31 @@ class DspAnalyzer {
     // Chord window spans the whole FFT (85 ms at 48 kHz, no zero padding): its main lobe
     // is ±2 bins, narrow enough to keep a triad's voices 50 Hz apart in separate peaks.
     final chordWinSize = fftSize;
-    final chordWin = _hannWindow(chordWinSize);
+    // Below G3 a triad's voices sit only 20-35 Hz apart (E2 major is 82/104/123 Hz), which
+    // the 85 ms window still blurs into one lobe. Low chords get a window twice as long
+    // (171 ms at 48 kHz), again spanning its own FFT.
+    final lowChordFftSize = fftSize * 2;
+    final lowChordFreqPerBin = sampleRate / lowChordFftSize;
+    // Lowest strong partial that sends a frame to the low chord window.
+    const lowChordMaxHz = 260.0;
+    // Shortest chord window worth searching: a 32 ms window still parts voices a major
+    // third apart from A3 up, which a short stab cut off by gaps may leave.
+    final minChordWinSize = (lowWinSize * 0.75).round();
+    // The low chord window's halves are long enough to each hold a whole cycle of a fast
+    // vibrato and so look alike, and so can its quarters, depending on the vibrato's phase.
+    // Its 21 ms eighths cannot: some pair differs (cosine 0.04-0.05 for a 12 Hz, ±80 Hz
+    // wobble), while a beating low triad's eighths all stay at 0.56 or more.
+    const minLowChordPieceCos = 0.4;
+    // With the eighths guarding against vibrato, the halves only need to roughly agree: a
+    // low triad's beats are too slow to average out over 85 ms, so its halves differ by up
+    // to 0.9.
+    const minLowChordHalfCos = 0.88;
     final freqPerBin = sampleRate / fftSize;
 
     final minBin = math.max(2, (48.0 / freqPerBin).floor());
     final maxBin = math.min((fftSize ~/ 2) - 1, (6500.0 / freqPerBin).ceil());
     final flatMaxBin = math.min((fftSize ~/ 2) - 1, (8500.0 / freqPerBin).ceil());
     final skirtBins = math.max(8, ((fftSize / winSize) * 1.9).round());
-    const chordSkirtBins = 3;
 
     final padHalf = lowWinSize >> 1;
     final padded = Float32List(samples.length + lowWinSize);
@@ -971,11 +1011,68 @@ class DspAnalyzer {
     final mag = Float64List(fftSize >> 1);
     final lowMag = Float64List(fftSize >> 1);
     final chordMag = Float64List(fftSize >> 1);
+    final lowChordMag = Float64List(lowChordFftSize >> 1);
+    final lowChordRe = Float64List(lowChordFftSize);
+    final lowChordIm = Float64List(lowChordFftSize);
     final halfMagA = Float64List(fftSize >> 1);
     final halfMagB = Float64List(fftSize >> 1);
-    final residual = Float64List(fftSize >> 1);
+    // The eighths only need to show a sweep, so a half-size FFT (2x zero padding) will do.
+    final pieceFftSize = fftSize >> 1;
+    final pieceRe = Float64List(pieceFftSize);
+    final pieceIm = Float64List(pieceFftSize);
+    final pieceMags = List.generate(8, (_) => Float64List(pieceFftSize >> 1));
+    final pieceMinBin = math.max(2, (48.0 * pieceFftSize / sampleRate).floor());
+    final pieceMaxBin =
+        math.min((pieceFftSize >> 1) - 1, (6500.0 * pieceFftSize / sampleRate).ceil());
+    final residualBuf = Float64List(lowChordFftSize >> 1);
+    final hannCache = <int, Float32List>{};
+    Float32List cachedHann(int len) => hannCache.putIfAbsent(len, () => _hannWindow(len));
 
     final minActiveRms = math.max(0.0035, peak * 0.025);
+
+    // 2 ms RMS envelope. Chord windows are kept inside the current note: a short, choppy
+    // stab's 85 ms window would otherwise straddle the gaps and the stabs either side, and
+    // its smeared spectrum failed the steadiness check, leaving YIN to beat between voices.
+    final envBlock = _envelopeBlockSize(sampleRate);
+    final envRms = _blockRmsEnvelope(samples, envBlock);
+    final noteGapBlocks = (_noteGapSec * sampleRate / envBlock).round();
+    // Window of up to [targetLen] samples around [center] that stays inside its note.
+    ({int start, int len}) noteWindowAround(int center, int targetLen) {
+      final cb = math.min(envRms.length - 1, center ~/ envBlock);
+      var level = 0.0;
+      for (var k = math.max(0, cb - 5); k <= math.min(envRms.length - 1, cb + 5); k++) {
+        if (envRms[k] > level) level = envRms[k];
+      }
+      final quiet = level * _noteGapLevel;
+      final reach = (targetLen + envBlock - 1) ~/ envBlock;
+      var loBlock = cb;
+      var hiBlock = cb;
+      var run = 0;
+      for (var k = cb; k >= math.max(0, cb - reach); k--) {
+        if (envRms[k] >= quiet) {
+          loBlock = k;
+          run = 0;
+        } else if (++run >= noteGapBlocks) {
+          break;
+        }
+      }
+      run = 0;
+      for (var k = cb; k <= math.min(envRms.length - 1, cb + reach); k++) {
+        if (envRms[k] >= quiet) {
+          hiBlock = k;
+          run = 0;
+        } else if (++run >= noteGapBlocks) {
+          break;
+        }
+      }
+      final lo = loBlock * envBlock;
+      final hi = math.min(samples.length, (hiBlock + 1) * envBlock);
+      // Even lengths keep the two halves of the steadiness check equal.
+      final len = math.min(targetLen, hi - lo) & ~1;
+      final start = math.max(lo, math.min(hi - len, center - (len >> 1)));
+      return (start: start, len: len);
+    }
+
     final frames = <PitchFrame>[];
     final noiseSpans = <NoiseSpan>[];
     double flatSum = 0.0;
@@ -1024,31 +1121,59 @@ class DspAnalyzer {
         return lowMag;
       }
 
-      // Windows reaching past the padding read as silence (the FFT helper bounds-checks).
-      Float64List getChordMag() {
-        final chordStart = center + padHalf - (chordWinSize >> 1);
-        _computeMagSpectrumInto(
-            padded, chordStart, chordWin, fftSize, reScratch, imScratch, chordMag);
-        return chordMag;
-      }
-
-      // The chord window is long enough to smear a fast sweep into a fan of false voices,
-      // so only trust it when its two halves (42.7 ms each) show the same spectrum.
-      bool chordWindowIsSteady() {
-        final quarter = chordWinSize >> 2;
-        final startA = center - quarter + padHalf - (lowWinSize >> 1);
-        final startB = center + quarter + padHalf - (lowWinSize >> 1);
-        _computeMagSpectrumInto(padded, startA, lowWin, fftSize, reScratch, imScratch, halfMagA);
-        _computeMagSpectrumInto(padded, startB, lowWin, fftSize, reScratch, imScratch, halfMagB);
+      double cosineSimilarityOver(Float64List a, Float64List b, [int? lo, int? hi]) {
         var dot = 0.0;
         var normA = 0.0;
         var normB = 0.0;
-        for (var b = minBin; b <= maxBin; b++) {
-          dot += halfMagA[b] * halfMagB[b];
-          normA += halfMagA[b] * halfMagA[b];
-          normB += halfMagB[b] * halfMagB[b];
+        for (var k = lo ?? minBin; k <= (hi ?? maxBin); k++) {
+          dot += a[k] * b[k];
+          normA += a[k] * a[k];
+          normB += b[k] * b[k];
         }
-        return dot >= 0.95 * math.sqrt(normA * normB);
+        return normA > 0.0 && normB > 0.0 ? dot / math.sqrt(normA * normB) : 1.0;
+      }
+
+      // Fills [out] with the spectrum of a Hann window of up to [targetLen] samples kept
+      // inside the current note, zero-padded to [n] samples, and returns the window, or null
+      // when it is too short or unsteady. A long window smears a fast sweep into a fan of
+      // false voices, so it is only trusted when its two halves show the same spectrum.
+      ({int start, int len})? steadyChordSpectrum(
+        int targetLen,
+        int n,
+        Float64List re,
+        Float64List im,
+        Float64List out, {
+        double minHalfCos = 0.95,
+      }) {
+        final w = noteWindowAround(center, targetLen);
+        if (w.len < minChordWinSize) return null;
+        final half = w.len >> 1;
+        final halfWin = cachedHann(half);
+        _computeMagSpectrumInto(
+            padded, w.start + padHalf, halfWin, fftSize, reScratch, imScratch, halfMagA);
+        _computeMagSpectrumInto(
+            padded, w.start + half + padHalf, halfWin, fftSize, reScratch, imScratch, halfMagB);
+        if (cosineSimilarityOver(halfMagA, halfMagB) < minHalfCos) return null;
+        _computeMagSpectrumInto(padded, w.start + padHalf, cachedHann(w.len), n, re, im, out);
+        return w;
+      }
+
+      // Whether all eight pieces of a window show the same spectrum (see minLowChordPieceCos).
+      bool windowPiecesAgree(int start, int len, double minCos) {
+        final pieces = pieceMags.length;
+        final piece = len ~/ pieces;
+        final pieceWin = cachedHann(piece);
+        for (var q = 0; q < pieces; q++) {
+          _computeMagSpectrumInto(padded, start + q * piece + padHalf, pieceWin, pieceFftSize,
+              pieceRe, pieceIm, pieceMags[q]);
+        }
+        for (var a = 0; a < pieces; a++) {
+          for (var b = a + 1; b < pieces; b++) {
+            final c = cosineSimilarityOver(pieceMags[a], pieceMags[b], pieceMinBin, pieceMaxBin);
+            if (c < minCos) return false;
+          }
+        }
+        return true;
       }
 
       final flat = _spectralFlatness(mag, minBin, flatMaxBin);
@@ -1077,6 +1202,9 @@ class DspAnalyzer {
         final bM = pMain.bin;
         if (bH <= 3 || bH >= spec.length - 4 || bM <= bH + 2) return candidateHz;
         if (spec[bH] < spec[bH - 1] || spec[bH] < spec[bH + 1]) return candidateHz;
+        // The ±4-bin search reaches ±47 Hz, so the peak found may be a neighbouring voice
+        // rather than the sub-octave: G3 major's 196 Hz turned its 294 Hz fifth into "196".
+        if ((pHalf.hz - halfHz).abs() > halfHz * 0.06) return candidateHz;
 
         var valleyMin = pHalf.mag;
         for (var b = bH + 1; b < bM; b++) {
@@ -1152,14 +1280,21 @@ class DspAnalyzer {
         continue;
       }
 
+      // The spectrum the polyphony search runs on, and its bin grid: the 16 ms one at first,
+      // swapped for a chord spectrum in chord mode below.
+      var residual = Float64List.sublistView(residualBuf, 0, fftSize >> 1);
       residual.setAll(0, mag);
+      var sFreqPerBin = freqPerBin;
+      var sMinBin = minBin;
+      var sMaxBin = maxBin;
+      var sFlatMaxBin = flatMaxBin;
       final candidates = <F0Candidate>[];
 
       // Widest suppression radius, in bins; narrowed when searching the 85 ms chord
       // spectrum, whose main lobe is far narrower than the 16 ms one the radii were sized for.
       var lobeCapBins = 1 << 30;
       void suppressHarmonics(double f0Hz) {
-        final baseBin = f0Hz / freqPerBin;
+        final baseBin = f0Hz / sFreqPerBin;
         final maxH2R = f0Hz < 160.0
             ? math.max(5, (baseBin * 0.65).floor())
             : math.max(4, (baseBin * 0.55).floor());
@@ -1229,32 +1364,74 @@ class DspAnalyzer {
       var closeChord = false;
       var lowestStrongHz = double.infinity;
       var lowPeakMag = 0.0;
-      if (maxMag > 0.0) {
-        final lowSpec = getLowMag();
-        for (var b = minBin; b < flatMaxBin; b++) {
-          if (lowSpec[b] > lowPeakMag) lowPeakMag = lowSpec[b];
+      // Spectrum the close-chord scan and root check read: the 42.7 ms one, or the low
+      // chord spectrum when that resolves a low cluster.
+      var rootSpec = getLowMag();
+      var rootFreqPerBin = freqPerBin;
+      void scanCloseChord(Float64List spec, double fpb, int nbhd) {
+        final lo = math.max(2, (48.0 / fpb).floor());
+        final hi = math.min(spec.length - 1, (6500.0 / fpb).ceil());
+        final flatHi = math.min(spec.length - 1, (8500.0 / fpb).ceil());
+        closeChord = false;
+        lowestStrongHz = double.infinity;
+        lowPeakMag = 0.0;
+        for (var b = lo; b < flatHi; b++) {
+          if (spec[b] > lowPeakMag) lowPeakMag = spec[b];
         }
         var prevHz = double.negativeInfinity;
-        for (var b = minBin + 3; b <= maxBin - 3; b++) {
-          final m = lowSpec[b];
+        for (var b = lo + nbhd; b <= hi - nbhd; b++) {
+          final m = spec[b];
           if (m < lowPeakMag * 0.3) continue;
           var isPeak = true;
-          for (var k = b - 3; k <= b + 3 && isPeak; k++) {
-            if (lowSpec[k] > m) isPeak = false;
+          for (var k = b - nbhd; k <= b + nbhd && isPeak; k++) {
+            if (spec[k] > m) isPeak = false;
           }
           if (!isPeak) continue;
-          final hz = _parabolicBin(lowSpec, b) * freqPerBin;
+          final hz = _parabolicBin(spec, b) * fpb;
           if (hz < lowestStrongHz) lowestStrongHz = hz;
           if (hz - prevHz < closeHz) closeChord = true;
           prevHz = hz;
         }
       }
 
+      if (maxMag > 0.0) scanCloseChord(rootSpec, freqPerBin, 3);
+      // Low cluster: the 42.7 ms window cannot part a low triad's voices at all (one broad
+      // lobe, or YIN's beat period), so look again in the 171 ms low chord window and, when
+      // that shows close voices, search it for the chord. A clear YIN period that is a real
+      // spectral peak is a single (if wobbling) note: a low triad's beats leave YIN at 0.92
+      // clarity at best, or on their common period, which has no energy of its own. A slow
+      // vibrato is too shallow for the eighths to catch.
+      final clearSingleNote =
+          yinCand != null && yinCand.clarity >= 0.96 && !isMissingFundamental(yinCand.hz);
+      var lowChordLen = 0;
+      if (maxMag > 0.0 && lowestStrongHz < lowChordMaxHz && !clearSingleNote) {
+        final lowWindow = steadyChordSpectrum(
+          lowChordFftSize,
+          lowChordFftSize,
+          lowChordRe,
+          lowChordIm,
+          lowChordMag,
+          minHalfCos: minLowChordHalfCos,
+        );
+        if (lowWindow != null) {
+          final saved = (closeChord, lowestStrongHz, lowPeakMag);
+          scanCloseChord(lowChordMag, lowChordFreqPerBin, 2);
+          if (closeChord &&
+              windowPiecesAgree(lowWindow.start, lowWindow.len, minLowChordPieceCos)) {
+            lowChordLen = lowWindow.len;
+            rootSpec = lowChordMag;
+            rootFreqPerBin = lowChordFreqPerBin;
+          } else {
+            (closeChord, lowestStrongHz, lowPeakMag) = saved;
+          }
+        }
+      }
+
       // A genuine root is its own spectral peak, not the shoulder of a neighbouring voice.
       bool hasLowRootAt(double hz) {
         if (hz > lowestStrongHz * 1.03) return false;
-        final spec = getLowMag();
-        final p = _peakNearHz(spec, hz, freqPerBin, 2);
+        final spec = rootSpec;
+        final p = _peakNearHz(spec, hz, rootFreqPerBin, 2);
         return p.mag >= lowPeakMag * 0.08 &&
             p.mag >= spec[p.bin - 1] &&
             p.mag >= spec[p.bin + 1] &&
@@ -1303,14 +1480,34 @@ class DspAnalyzer {
       // that wobble as they beat and leave stray shoulders (the old "379 Hz" voice). Search
       // the 85 ms chord spectrum instead, rescale the relative thresholds to it, and redo
       // any YIN root's harmonic suppression there.
-      final chordMode = (missingFundamental || closeChord) && chordWindowIsSteady();
+      // Low clusters use the 171 ms low chord spectrum found above; any window is kept
+      // inside the current note, so a short stab is searched over just its own samples.
+      var chordLen = 0;
+      var chordFftSize = fftSize;
+      var chordSpec = chordMag;
+      if (lowChordLen > 0) {
+        chordLen = lowChordLen;
+        chordFftSize = lowChordFftSize;
+        chordSpec = lowChordMag;
+      } else if (missingFundamental || closeChord) {
+        chordLen =
+            steadyChordSpectrum(chordWinSize, fftSize, reScratch, imScratch, chordMag)?.len ?? 0;
+      }
+      final chordMode = chordLen > 0;
       var skirtRatio = 2.95;
+      // A Hann window's main lobe spans ±2 bins of its own length; a shorter window
+      // zero-padded to the FFT spreads it over proportionally more bins.
+      var chordSkirtBins = 3;
       if (chordMode) {
-        final chordSpec = getChordMag();
+        sFreqPerBin = sampleRate / chordFftSize;
+        sMinBin = math.max(2, (48.0 / sFreqPerBin).floor());
+        sMaxBin = math.min((chordFftSize >> 1) - 1, (6500.0 / sFreqPerBin).ceil());
+        sFlatMaxBin = math.min((chordFftSize >> 1) - 1, (8500.0 / sFreqPerBin).ceil());
+        residual = Float64List.sublistView(residualBuf, 0, chordFftSize >> 1);
         residual.setAll(0, chordSpec);
         maxMag = 0.0;
         totalEnergy = 0.0;
-        for (var b = minBin; b < flatMaxBin; b++) {
+        for (var b = sMinBin; b < sFlatMaxBin; b++) {
           final m = chordSpec[b];
           if (m > maxMag) maxMag = m;
           totalEnergy += m * m;
@@ -1318,7 +1515,9 @@ class DspAnalyzer {
         // Neighbouring voices' lobes still overlap a little, so a peak only needs to
         // double the valley beside it.
         skirtRatio = 2.0;
-        lobeCapBins = 2;
+        final padding = chordFftSize / chordLen;
+        lobeCapBins = (2 * padding).round();
+        chordSkirtBins = (3 * padding).round();
         for (final c in candidates) {
           suppressHarmonics(c.hz);
         }
@@ -1331,7 +1530,7 @@ class DspAnalyzer {
       while (candidates.length < 3 && passes++ < 12) {
         if (candidates.isNotEmpty) {
           var remE = 0.0;
-          for (var b = minBin; b < flatMaxBin; b++) {
+          for (var b = sMinBin; b < sFlatMaxBin; b++) {
             remE += residual[b] * residual[b];
           }
           if (remE < totalEnergy * 0.06) break;
@@ -1342,7 +1541,7 @@ class DspAnalyzer {
         double bestWideSkirt = 0.0;
         int bestBin = -1;
 
-        for (var b = minBin; b <= maxBin; b++) {
+        for (var b = sMinBin; b <= sMaxBin; b++) {
           final base = residual[b];
           if (base < maxMag * (candidates.isEmpty ? 0.10 : 0.13)) continue;
           if (base < residual[b - 1] || base < residual[b + 1]) continue;
@@ -1369,8 +1568,8 @@ class DspAnalyzer {
             var leftValley = base;
             var rightValley = base;
             for (var k = 1; k <= chordSkirtBins; k++) {
-              leftValley = math.min(leftValley, residual[math.max(minBin, b - k)]);
-              rightValley = math.min(rightValley, residual[math.min(maxBin, b + k)]);
+              leftValley = math.min(leftValley, residual[math.max(sMinBin, b - k)]);
+              rightValley = math.min(rightValley, residual[math.min(sMaxBin, b + k)]);
             }
             wideSkirt = narrowSkirt = math.max(leftValley, rightValley);
           } else {
@@ -1401,7 +1600,9 @@ class DspAnalyzer {
         final thresh = candidates.isEmpty ? maxMag * 0.11 : maxMag * 0.20;
         if (bestBin < 0 || bestScore < thresh) break;
 
-        final rawHz = _parabolicBin(residual, bestBin) * freqPerBin;
+        // In chord mode, interpolate on the untouched chord spectrum: an earlier voice's
+        // suppression may have zeroed the flank of this peak, which skews the parabola.
+        final rawHz = _parabolicBin(chordMode ? chordSpec : residual, bestBin) * sFreqPerBin;
         var hz = resolveSubharmonicRoot(rawHz);
         if (hz < rawHz * 0.7 &&
             candidates.any((ex) => (ex.hz - hz).abs() / math.min(ex.hz, hz) < 0.2)) {
@@ -1440,8 +1641,9 @@ class DspAnalyzer {
           }
         }
         suppressHarmonics(hz);
-        for (var k = math.max(0, bestBin - 2);
-            k <= math.min(residual.length - 1, bestBin + 2);
+        final clearBins = chordMode ? math.max(2, lobeCapBins) : 2;
+        for (var k = math.max(0, bestBin - clearBins);
+            k <= math.min(residual.length - 1, bestBin + clearBins);
             k++) {
           residual[k] = 0.0;
         }
