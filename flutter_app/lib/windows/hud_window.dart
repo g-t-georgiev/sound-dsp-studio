@@ -64,7 +64,6 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
   bool _plVisible = false;
   bool _dspVisible = false;
   bool _eqPoppedOut = false;
-  bool _isFullScreen = false;
 
   @override
   void initState() {
@@ -164,24 +163,10 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
   }
 
   Future<void> _resizeForPanels() async {
-    // Full screen fills the monitor; the docked size is applied on leaving it.
-    if (_isFullScreen) return;
     await windowManager.setSize(_desiredWindowSize());
   }
 
-  static const _windowChannel = MethodChannel('studio/window');
-
-  Future<void> _toggleFullScreen() async {
-    final enter = !_isFullScreen;
-    setState(() => _isFullScreen = enter);
-    await _windowChannel.invokeMethod<void>('setFullScreen', enter);
-    if (!enter) {
-      // Back at the docked spot; re-apply the size in case panels were toggled.
-      await _resizeForPanels();
-    }
-  }
-
-  /// Title-bar button (minimize / full screen / close), styled like close.
+  /// Title-bar button (minimize / close), styled like close.
   Widget _windowButton({
     required String tooltip,
     required IconData icon,
@@ -681,7 +666,6 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
             children: [
               WinampDeckHeader(
                 title: 'SoundAsset Studio · Capture Deck',
-                draggable: !_isFullScreen,
                 subtitle: widget.backend.backendName,
                 actions: [
                   WinampDockToggle(
@@ -709,12 +693,6 @@ class _HudWindowAppState extends State<HudWindowApp> with WindowListener {
                     tooltip: 'Minimize',
                     icon: Icons.remove,
                     onTap: () => windowManager.minimize(),
-                  ),
-                  const SizedBox(width: 6),
-                  _windowButton(
-                    tooltip: _isFullScreen ? 'Exit full screen' : 'Full screen',
-                    icon: _isFullScreen ? Icons.fullscreen_exit : Icons.fullscreen,
-                    onTap: _toggleFullScreen,
                   ),
                   const SizedBox(width: 6),
                   _windowButton(
