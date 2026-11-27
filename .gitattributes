@@ -1,5 +1,6 @@
-# Flutter regenerates these with Windows (CRLF) line endings on every build.
-# Normalise them so they don't show up as changed.
-flutter_app/windows/flutter/generated_plugin_registrant.cc text eol=crlf
-flutter_app/windows/flutter/generated_plugin_registrant.h text eol=crlf
-flutter_app/windows/flutter/generated_plugins.cmake text eol=crlf
+# Flutter regenerates these on every `flutter pub get` / build, and on Windows
+# it writes them with LF line endings. Check them out as LF too, so the
+# regenerated files are byte-identical and don't show up as changed.
+flutter_app/windows/flutter/generated_plugin_registrant.cc text eol=lf
+flutter_app/windows/flutter/generated_plugin_registrant.h text eol=lf
+flutter_app/windows/flutter/generated_plugins.cmake text eol=lf
