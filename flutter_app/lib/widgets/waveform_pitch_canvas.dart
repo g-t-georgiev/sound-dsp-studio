@@ -1,4 +1,6 @@
+import 'dart:typed_data';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import '../dsp/dsp_analyzer.dart';
 import '../models/sound_asset.dart';
@@ -13,7 +15,9 @@ class CanvasTimeRange {
 
 class WaveformPitchCanvas extends StatefulWidget {
   final AnalyzedSegment segment;
-  final double? playheadSec;
+  /// Playhead position in seconds; null hides it. Listened to directly so
+  /// playhead movement repaints only the playhead layer.
+  final ValueListenable<double>? playhead;
   final String? selectedTrackId;
   final String? isolatedTrackId;
   final ({double loHz, double hiHz})? eqBandHz;
@@ -24,7 +28,7 @@ class WaveformPitchCanvas extends StatefulWidget {
   const WaveformPitchCanvas({
     super.key,
     required this.segment,
-    this.playheadSec,
+    this.playhead,
     this.selectedTrackId,
     this.isolatedTrackId,
     this.eqBandHz,
@@ -233,17 +237,35 @@ class _WaveformPitchCanvasState extends State<WaveformPitchCanvas> {
                               _dragPreview = null;
                             });
                           },
-                    child: CustomPaint(
-                      size: size,
-                      painter: _WaveformPitchPainter(
-                        segment: widget.segment,
-                        playheadSec: widget.playheadSec,
-                        selectedTrackId: widget.selectedTrackId,
-                        isolatedTrackId: widget.isolatedTrackId,
-                        hoveredTrackId: _hoveredTrackId,
-                        eqBandHz: widget.eqBandHz,
-                        activeRange: activeRange,
-                      ),
+                    // The cue drawing is expensive for long cues (every
+                    // pitch frame and sweep point), so it sits behind its own
+                    // RepaintBoundary and only repaints when its inputs
+                    // change. The playhead moves every 30 ms and is drawn on
+                    // a separate, cheap layer on top.
+                    child: Stack(
+                      children: [
+                        RepaintBoundary(
+                          child: CustomPaint(
+                            size: size,
+                            painter: _WaveformPitchPainter(
+                              segment: widget.segment,
+                              selectedTrackId: widget.selectedTrackId,
+                              isolatedTrackId: widget.isolatedTrackId,
+                              hoveredTrackId: _hoveredTrackId,
+                              eqBandHz: widget.eqBandHz,
+                              activeRange: activeRange,
+                            ),
+                          ),
+                        ),
+                        if (widget.playhead != null)
+                          CustomPaint(
+                            size: size,
+                            painter: _PlayheadPainter(
+                              playhead: widget.playhead!,
+                              durationSec: widget.segment.durationSec,
+                            ),
+                          ),
+                      ],
                     ),
                   ),
                 );
@@ -293,7 +315,6 @@ class _WaveformPitchCanvasState extends State<WaveformPitchCanvas> {
 
 class _WaveformPitchPainter extends CustomPainter {
   final AnalyzedSegment segment;
-  final double? playheadSec;
   final String? selectedTrackId;
   final String? isolatedTrackId;
   final String? hoveredTrackId;
@@ -305,7 +326,6 @@ class _WaveformPitchPainter extends CustomPainter {
 
   _WaveformPitchPainter({
     required this.segment,
-    required this.playheadSec,
     required this.selectedTrackId,
     required this.isolatedTrackId,
     required this.hoveredTrackId,
@@ -365,27 +385,22 @@ class _WaveformPitchPainter extends CustomPainter {
       );
     }
 
-    // Raw PCM waveform envelope
-    final samples = segment.samples;
-    if (samples.isNotEmpty) {
-      final step = math.max(1, (samples.length / w).floor());
+    // Raw PCM waveform envelope, from a cached min/max summary so a
+    // multi-minute cue doesn't rescan millions of samples on every paint.
+    final peaks = _WaveformPeaks.of(segment.samples);
+    if (peaks != null) {
       final midY = waveH / 2.0;
       final wavePaint = Paint()
         ..color = StudioColors.textMuted
         ..strokeWidth = 1.0;
-      for (var x = 0; x < w.floor(); x++) {
-        final start = ((x / w) * samples.length).floor();
-        final end = math.min(samples.length, start + step);
-        double minV = 0.0;
-        double maxV = 0.0;
-        for (var i = start; i < end; i++) {
-          final v = samples[i];
-          if (v < minV) minV = v;
-          if (v > maxV) maxV = v;
-        }
+      final cols = w.floor();
+      for (var x = 0; x < cols; x++) {
+        final b0 = (x * peaks.bins / cols).floor();
+        final b1 = math.max(b0 + 1, ((x + 1) * peaks.bins / cols).floor());
+        final mm = peaks.range(b0, b1);
         canvas.drawLine(
-          Offset(x.toDouble(), midY - maxV * (waveH * 0.44)),
-          Offset(x.toDouble(), midY - minV * (waveH * 0.44)),
+          Offset(x.toDouble(), midY - mm.max * (waveH * 0.44)),
+          Offset(x.toDouble(), midY - mm.min * (waveH * 0.44)),
           wavePaint,
         );
       }
@@ -559,18 +574,6 @@ class _WaveformPitchPainter extends CustomPainter {
       _drawLabel(canvas, lbl, Offset(boxX + 4, 6), StudioColors.cyanHover);
     }
 
-    // Playhead
-    if (playheadSec != null && playheadSec! >= 0 && playheadSec! <= dur) {
-      final px = (playheadSec! / dur) * w;
-      canvas.drawLine(
-        Offset(px, 0),
-        Offset(px, h - 18),
-        Paint()
-          ..color = const Color(0xFFF8FAFC)
-          ..strokeWidth = 1.5,
-      );
-    }
-
     // Footer time axis
     _drawLabel(canvas, '0.00s', Offset(6, h - 14), StudioColors.textMuted);
     _drawLabel(
@@ -603,5 +606,85 @@ class _WaveformPitchPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _WaveformPitchPainter old) => true;
+  bool shouldRepaint(covariant _WaveformPitchPainter old) =>
+      !identical(old.segment, segment) ||
+      old.selectedTrackId != selectedTrackId ||
+      old.isolatedTrackId != isolatedTrackId ||
+      old.hoveredTrackId != hoveredTrackId ||
+      old.eqBandHz != eqBandHz ||
+      old.activeRange?.startSec != activeRange?.startSec ||
+      old.activeRange?.endSec != activeRange?.endSec;
+}
+
+class _PlayheadPainter extends CustomPainter {
+  final ValueListenable<double> playhead;
+  final double durationSec;
+
+  _PlayheadPainter({required this.playhead, required this.durationSec})
+      : super(repaint: playhead);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final dur = math.max(0.02, durationSec);
+    final ph = playhead.value;
+    if (ph < 0 || ph > dur) return;
+    final px = (ph / dur) * size.width;
+    canvas.drawLine(
+      Offset(px, 0),
+      Offset(px, size.height - 18),
+      Paint()
+        ..color = const Color(0xFFF8FAFC)
+        ..strokeWidth = 1.5,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _PlayheadPainter old) =>
+      old.playhead != playhead || old.durationSec != durationSec;
+}
+
+/// Fixed-resolution min/max summary of a sample buffer, computed once per
+/// buffer and cached for as long as the buffer is alive.
+class _WaveformPeaks {
+  static const int _maxBins = 4096;
+  static final Expando<_WaveformPeaks> _cache = Expando('waveformPeaks');
+
+  final Float32List mins;
+  final Float32List maxs;
+  int get bins => mins.length;
+
+  _WaveformPeaks._(this.mins, this.maxs);
+
+  static _WaveformPeaks? of(Float32List samples) {
+    if (samples.isEmpty) return null;
+    final cached = _cache[samples];
+    if (cached != null) return cached;
+    final n = samples.length;
+    final bins = math.min(_maxBins, n);
+    final mins = Float32List(bins);
+    final maxs = Float32List(bins);
+    for (var b = 0; b < bins; b++) {
+      final start = (b * n) ~/ bins;
+      final end = math.max(start + 1, ((b + 1) * n) ~/ bins);
+      var lo = 0.0, hi = 0.0;
+      for (var i = start; i < end; i++) {
+        final v = samples[i];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+      mins[b] = lo;
+      maxs[b] = hi;
+    }
+    return _cache[samples] = _WaveformPeaks._(mins, maxs);
+  }
+
+  ({double min, double max}) range(int b0, int b1) {
+    final end = math.min(bins, b1);
+    var lo = 0.0, hi = 0.0;
+    for (var b = math.min(b0, bins - 1); b < end; b++) {
+      if (mins[b] < lo) lo = mins[b];
+      if (maxs[b] > hi) hi = maxs[b];
+    }
+    return (min: lo, max: hi);
+  }
 }
