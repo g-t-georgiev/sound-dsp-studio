@@ -7,6 +7,10 @@ name: Sync dev
 # It never force-pushes: if dev has commits main doesn't (work merged into
 # dev while the release PR was open, or a squash/rebase merge into main),
 # the job stops and leaves dev alone.
+#
+# dev is protected by the protect-dev ruleset (PRs only), which GITHUB_TOKEN
+# can't bypass. Deploy keys can, so the push goes over SSH with a write-enabled
+# deploy key whose private half is stored in the SYNC_DEV_DEPLOY_KEY secret.
 
 on:
   push:
@@ -14,7 +18,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: sync-dev
@@ -28,6 +32,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          ssh-key: ${{ secrets.SYNC_DEV_DEPLOY_KEY }}
 
       - name: Fast-forward dev to main
         run: |
