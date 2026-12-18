@@ -40,3 +40,5 @@ jobs:
         with:
           name: sound-asset-studio-windows
           path: flutter_app/build/windows/x64/runner/Release/
+          # Artifacts are only kept for debugging failed runs.
+          retention-days: 2
