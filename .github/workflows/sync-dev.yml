@@ -1,0 +1,51 @@
+name: Sync dev
+
+# After dev is merged into main, main gets a merge commit that dev lacks.
+# This fast-forwards dev to main so the next feature branch starts from
+# the same commit and the next dev -> main PR shows no stale differences.
+#
+# It never force-pushes: if dev has commits main doesn't (work merged into
+# dev while the release PR was open, or a squash/rebase merge into main),
+# the job stops and leaves dev alone.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-dev
+  cancel-in-progress: false
+
+jobs:
+  sync-dev:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fast-forward dev to main
+        run: |
+          git fetch origin dev
+          main_sha=$(git rev-parse origin/main)
+          dev_sha=$(git rev-parse origin/dev)
+
+          if [ "$main_sha" = "$dev_sha" ]; then
+            echo "dev is already at main ($main_sha)."
+            exit 0
+          fi
+
+          if ! git merge-base --is-ancestor origin/dev origin/main; then
+            echo "::warning::dev has commits that main doesn't, so it can't be fast-forwarded. Merge main into dev by hand (or merge dev into main with a merge commit, not squash/rebase)."
+            git log --oneline origin/main..origin/dev
+            exit 0
+          fi
+
+          # A plain (non-force) push only succeeds as a fast-forward.
+          git push origin "origin/main:refs/heads/dev"
+          echo "Fast-forwarded dev from ${dev_sha:0:7} to ${main_sha:0:7}."
